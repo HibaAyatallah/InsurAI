@@ -1,0 +1,47 @@
+﻿.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+node_modules/
+
+# Windows
+desktop.ini
+Thumbs.db
+
+# Local database and uploaded files
+*.db
+*.sqlite3
+storage/uploads/
+
+# AI model weights
+*.pth
+*.pt
+*.onnx
+storage/ocr_models/
+storage/vision_models/
+
+# Datasets and generated data
+data/raw/*
+!data/raw/**/
+!data/raw/**/.gitkeep
+data/processed/*
+!data/processed/**/
+!data/processed/**/.gitkeep
+
+# Local storage
+storage/uploads/
+
+# Never publish local datasets, processed data or storage
+data/raw/
+data/processed/
+storage/
+
+# Generated frontend files
+frontend/dist/
+*.tsbuildinfo
+
+# Frontend generated files
+frontend/dist/
+frontend/tsconfig.tsbuildinfo

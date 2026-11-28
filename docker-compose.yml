@@ -1,0 +1,48 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: insurai
+      POSTGRES_USER: insurai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the root .env}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U insurai -d insurai"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  backend:
+    build:
+      context: ./backend
+      args:
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu126}
+    environment:
+      DATABASE_URL: postgresql+psycopg://insurai:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the root .env}@db:5432/insurai
+      STORAGE_DIR: /data/uploads
+      ALLOWED_ORIGINS: http://localhost:5173
+      AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET in the root .env before starting Compose}
+      INSURANCE_DOCS_DIR: /data/insurance_documents
+      OCR_MODEL_DIR: /models/ocr
+      EASYOCR_MODULE_PATH: /tmp/easyocr
+      YOLO_MODEL_PATH: ${YOLO_MODEL_PATH:-/models/vision/yolo11n-seg.pt}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./storage/uploads:/data/uploads
+      - ./data/raw/insurance_documents:/data/insurance_documents:ro
+      - ./storage/ocr_models:/models/ocr:ro
+      - ./storage/vision_models:/models/vision:ro
+    depends_on:
+      db:
+        condition: service_healthy
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+volumes:
+  postgres_data:
