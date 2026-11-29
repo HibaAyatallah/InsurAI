@@ -1,0 +1,2 @@
+# RAG embeddings; install after requirements.txt when the model cache is available.
+sentence-transformers==6.3.0

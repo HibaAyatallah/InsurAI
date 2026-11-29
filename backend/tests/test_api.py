@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -131,13 +132,70 @@ def test_pdf_text_extraction_and_ocr_status(client: TestClient):
     assert persisted.status_code == 200 and "Constat amiable" in persisted.json()["text"]
 
 
-def test_agent_rag_search_endpoint_returns_citations(client: TestClient):
+def test_agent_rag_search_endpoint_returns_citations(client: TestClient, tmp_path, monkeypatch):
+    from app.ai.rag import service
+
+    source_dir = tmp_path / "policies"
+    source_dir.mkdir()
+    pdf = Path(__file__).resolve().parents[2] / "data" / "raw" / "insurance_documents" / "arrete_1053_06_0.pdf"
+    (source_dir / pdf.name).write_bytes(pdf.read_bytes())
+    monkeypatch.setattr(settings, "rag_index_path", tmp_path / "rag.sqlite3")
+    monkeypatch.setattr(settings, "rag_upload_dir", tmp_path / "uploads")
+    monkeypatch.setattr(settings, "insurance_docs_dir", source_dir)
+    monkeypatch.setattr(service, "_embed", lambda texts, query=False: [[1.0, 0.0] for _ in texts])
     response = client.post("/api/v1/rag/search", json={"query": "garantie automobile accident exclusion"})
     assert response.status_code == 200
     result = response.json()
-    assert result["method"] == "BM25 lexical, sans embeddings ni génération LLM"
+    # The fixture deliberately returns one constant vector for every text, so
+    # the service must reject that uninformative vector signal and use BM25.
+    assert result["method"] == "BM25 (signal vectoriel constant écarté)"
+    assert result["vector_signal_active"] is False
     assert result["results"]
     assert all("source" in item and "page" in item for item in result["results"])
+
+
+def test_rag_ingest_query_citations_and_private_document_deletion(client: TestClient, tmp_path, monkeypatch):
+    from app.ai.rag import service as rag_service
+
+    import pymupdf
+
+    monkeypatch.setattr(settings, "rag_index_path", tmp_path / "rag.sqlite3")
+    monkeypatch.setattr(settings, "rag_upload_dir", tmp_path / "rag_uploads")
+    monkeypatch.setattr(settings, "insurance_docs_dir", tmp_path / "empty_corpus")
+    monkeypatch.setattr(settings, "rag_min_score", 0.3)
+    settings.insurance_docs_dir.mkdir(parents=True)
+    monkeypatch.setattr(rag_service, "_embed", lambda texts, query=False: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setattr(rag_service, "_generate", lambda *_: "La franchise mentionnée est de 10 % [S1].")
+
+    local_ingest = client.post("/api/v1/rag/ingest?include_local=true", data={})
+    assert local_ingest.status_code == 201, local_ingest.text
+    assert local_ingest.json()["local"]["errors"] == []
+
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 72), "La franchise automobile est de 10 pour cent.")
+    content = pdf.tobytes()
+    pdf.close()
+    imported = client.post("/api/v1/rag/ingest?include_local=false",
+                           files={"file": ("contrat.pdf", content, "application/pdf")})
+    assert imported.status_code == 201, imported.text
+    document_id = imported.json()["uploaded"]["document_id"]
+    listed = client.get("/api/v1/rag/documents")
+    assert listed.status_code == 200 and len(listed.json()) == 1
+    answer = client.post("/api/v1/rag/query", json={"query": "Quelle franchise est prévue ?"})
+    assert answer.status_code == 200, answer.text
+    assert "[S1]" in answer.json()["answer"]
+    assert answer.json()["citations"][0]["source"] == "contrat.pdf"
+    assert answer.json()["citations"][0]["page"] == 1
+
+    other = client.post("/api/v1/auth/register", json={
+        "full_name": "Compte Isolé", "email": "rag-other@example.com", "password": "Other-strong-pass-123",
+    }).json()
+    hidden = client.get("/api/v1/rag/documents", headers={"Authorization": f"Bearer {other['access_token']}"})
+    assert hidden.status_code == 200 and hidden.json() == []
+    removed = client.delete(f"/api/v1/rag/documents/{document_id}")
+    assert removed.status_code == 204
+    assert client.get("/api/v1/rag/documents").json() == []
 
 
 def test_upload_requires_existing_claim(client: TestClient):
@@ -172,12 +230,43 @@ def test_analytics_documents_and_model_unavailable_are_truthful(client: TestClie
     assert detection.status_code == 415
 
 
-def test_claim_agent_report_persists_real_retrieval_evidence(client: TestClient):
+def test_image_analysis_persists_vehicle_output_without_calling_it_a_damage(client: TestClient, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+    from app.api.routes import documents as document_routes
+
+    claim = create_claim(client)
+    image_bytes = BytesIO()
+    Image.new("RGB", (24, 24), color="white").save(image_bytes, format="JPEG")
+    uploaded = client.post(f"/api/v1/claims/{claim['id']}/documents",
+                           files={"file": ("vehicle.jpg", image_bytes.getvalue(), "image/jpeg")},
+                           data={"document_type": "photo"})
+    assert uploaded.status_code == 201
+    document_id = uploaded.json()["documents"][0]["id"]
+    monkeypatch.setattr(document_routes, "analyze_image", lambda _: {
+        "model_name": "yolo11n-seg.pt", "model_classes": ["car", "person"],
+        "vehicle_detection_available": True, "damage_model_available": False,
+        "vehicle_detections": [{"class_name": "car", "confidence": 0.91, "bbox_xyxy": [0, 0, 10, 10]}],
+        "damage_detections": [], "note": "COCO reconnaît un véhicule, pas un dommage.",
+    })
+    result = client.post(f"/api/v1/documents/{document_id}/analyze-image")
+    assert result.status_code == 201
+    assert result.json()["analysis_type"] == "vehicle_presence_only"
+    assert result.json()["results"]["vehicle_detections"][0]["class_name"] == "car"
+    assert result.json()["results"]["damage_detections"] == []
+    assert client.get(f"/api/v1/documents/{document_id}/image-analyses").json()[0]["id"] == result.json()["id"]
+
+
+def test_claim_agent_report_persists_real_retrieval_evidence(client: TestClient, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "rag_index_path", tmp_path / "rag.sqlite3")
+    monkeypatch.setattr(settings, "rag_upload_dir", tmp_path / "rag_uploads")
+    monkeypatch.setattr(settings, "insurance_docs_dir", tmp_path / "empty_corpus")
+    settings.insurance_docs_dir.mkdir(parents=True)
     claim = create_claim(client)
     response = client.post(f"/api/v1/claims/{claim['id']}/analyze")
     assert response.status_code == 201
     result = response.json()
-    assert result["analysis"]["mode"] == "rules_and_retrieval_only"
+    assert result["analysis"]["mode"] == "rules_and_hybrid_retrieval"
     assert result["analysis"]["decision"] == "human_review_required"
     assert result["confidence"] is None
     assert result["analysis"]["missing_documents"]
@@ -186,7 +275,7 @@ def test_claim_agent_report_persists_real_retrieval_evidence(client: TestClient)
 
 
 def test_models_and_postgresql_configuration(client: TestClient):
-    expected_tables = {"users", "claims", "vehicles", "documents", "damages", "insurance_policies", "analysis_reports"}
+    expected_tables = {"users", "claims", "vehicles", "documents", "damages", "insurance_policies", "analysis_reports", "image_analyses"}
     assert expected_tables <= set(Base.metadata.tables)
     # Ensure ORM mappings for all requested entities are registered and PostgreSQL URLs parse.
     assert all(model.__table__.name in expected_tables for model in (User, Claim, Vehicle, Document, Damage, InsurancePolicy, AnalysisReport))
@@ -196,9 +285,13 @@ def test_models_and_postgresql_configuration(client: TestClient):
 
 
 def test_frontend_origin_is_allowed_by_cors(client: TestClient):
-    response = client.options("/api/v1/health", headers={
-        "Origin": "http://localhost:5173",
-        "Access-Control-Request-Method": "GET",
-    })
-    assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    for origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
+        response = client.options("/api/v1/auth/login", headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        })
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == origin
+        assert "POST" in response.headers["access-control-allow-methods"]
+        assert "content-type" in response.headers["access-control-allow-headers"].lower()

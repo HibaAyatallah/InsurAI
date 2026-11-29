@@ -1,15 +1,18 @@
 from collections import Counter
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.ai.agent.service import analyze_claim
-from app.ai.rag.service import RAGUnavailable, search_contracts
+from app.ai.rag.service import (RAGUnavailable, delete_document as delete_rag_document,
+                                generate_grounded_answer, index_health, ingest_local_documents,
+                                ingest_uploaded_pdf, list_documents as list_rag_documents,
+                                search_contracts)
 from app.core.security import get_current_user
 from app.db.session import get_db
-from app.models import AnalysisReport, Claim, Damage, Document, User
+from app.models import AnalysisReport, Claim, Damage, Document, ImageAnalysis, User
 from app.schemas.analysis import AnalysisReportRead, RAGSearchRequest
 
 analytics_router = APIRouter(prefix="/analytics", tags=["analytics"])
@@ -41,11 +44,12 @@ def get_summary(db: Session = Depends(get_db), user: User = Depends(get_current_
 
 @analysis_router.post("/claims/{claim_id}/analyze", status_code=201)
 def run_claim_analysis(claim_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    claim = db.scalar(select(Claim).options(selectinload(Claim.vehicles), selectinload(Claim.documents))
+    claim = db.scalar(select(Claim).options(selectinload(Claim.vehicles), selectinload(Claim.documents),
+                                            selectinload(Claim.image_analyses))
                       .where(Claim.id == claim_id, Claim.owner_id == user.id))
     if claim is None:
         raise HTTPException(status_code=404, detail="Dossier de sinistre introuvable")
-    result = analyze_claim(claim, claim.documents)
+    result = analyze_claim(claim, claim.documents, claim.image_analyses)
     report = AnalysisReport(claim_id=claim.id, summary=result["summary"],
                             recommendations=result["recommendations"], confidence=None,
                             evidence=result["evidence"])
@@ -78,8 +82,65 @@ def search_policy_documents(payload: RAGSearchRequest, user: User = Depends(get_
     if len(query) < 3:
         raise HTTPException(status_code=422, detail="query doit contenir entre 3 et 1 000 caractères")
     try:
+        ingest_local_documents()
         result = search_contracts(query)
     except RAGUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    return {**result, "method": "BM25 lexical, sans embeddings ni génération LLM",
+    return {**result,
             "answer": None if not result["results"] else "Réponse générée désactivée : consultez les extraits cités ci-dessous."}
+
+
+@rag_router.get("/health")
+def rag_health(user: User = Depends(get_current_user)):
+    return index_health()
+
+
+@rag_router.get("/documents")
+def rag_documents(user: User = Depends(get_current_user)):
+    try:
+        return list_rag_documents(user.id)
+    except RAGUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@rag_router.post("/ingest", status_code=201)
+async def rag_ingest(file: UploadFile | None = File(default=None), include_local: bool = True,
+                    user: User = Depends(get_current_user)):
+    if file is None and not include_local:
+        raise HTTPException(status_code=422, detail="Ajoutez un PDF ou activez include_local.")
+    uploaded = None
+    if file is not None:
+        if (file.content_type or "").split(";", 1)[0].strip().lower() != "application/pdf":
+            raise HTTPException(status_code=415, detail="Seuls les documents PDF sont acceptés.")
+        content = await file.read(20 * 1024 * 1024 + 1)
+        if not content:
+            raise HTTPException(status_code=400, detail="Le PDF est vide.")
+        try:
+            uploaded = ingest_uploaded_pdf(file.filename or "document.pdf", content, user.id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RAGUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+    local = ingest_local_documents() if include_local else {"indexed": 0, "skipped": 0, "errors": []}
+    return {"uploaded": uploaded, "local": local}
+
+
+@rag_router.delete("/documents/{document_id}", status_code=204)
+def rag_delete_document(document_id: str, user: User = Depends(get_current_user)):
+    try:
+        deleted = delete_rag_document(document_id, user.id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Document indexé introuvable")
+    return None
+
+
+@rag_router.post("/query")
+def rag_query(payload: RAGSearchRequest, user: User = Depends(get_current_user)):
+    try:
+        return generate_grounded_answer(payload.query, user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except RAGUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None

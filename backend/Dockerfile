@@ -7,6 +7,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY requirements-ai.txt .
 RUN pip install --no-cache-dir torch==2.14.1 torchvision==0.29.1 --index-url ${TORCH_INDEX_URL} \
     && pip install --no-cache-dir -r requirements-ai.txt
+COPY requirements-rag.txt .
+RUN pip install --no-cache-dir -r requirements-rag.txt
 COPY app ./app
 COPY alembic ./alembic
 COPY alembic.ini ./alembic.ini

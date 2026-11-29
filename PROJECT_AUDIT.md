@@ -88,3 +88,36 @@ Vérifications après changements :
 - La base utilisateur de développement n'a pas été réinitialisée. Les smoke tests ont utilisé puis supprimé des bases et stockages temporaires.
 
 Les modèles CV/NLP/RAG génératifs ne sont pas entraînés ni simulés. Les annotations originales Car Damage et les décisions encore en attente sont préservées; conversion YOLO et entraînement restent suspendus selon la validation finale demandée dans le fil précédent.
+
+## Finalisation RAG et vision (28 novembre 2026)
+
+Le code et les tests ont été complétés sans remplacer l'architecture existante ni toucher aux sources `data/raw/`.
+
+### Modifications
+
+- Le RAG lit les pages PDF avec PyMuPDF, utilise EasyOCR local pour les pages sans texte lorsque les poids sont disponibles, découpe par phrases/paragraphes avec recouvrement, puis calcule des embeddings réels `intfloat/multilingual-e5-small` chargés exclusivement depuis le cache local.
+- Les passages, vecteurs JSON normalisés, pages et provenance sont persistés dans SQLite. Recherche hybride BM25/cosinus, anti-doublon par empreinte, réindexation lorsqu'un PDF local change, suppression du PDF privé et de ses vecteurs, séparation par propriétaire et protection du corpus partagé sont en place.
+- Réponses générées via Ollama ou fournisseur OpenAI-compatible configurable. Les lignes sans citation exploitable sont soit reliées à un passage dont le recouvrement lexical dépasse le seuil, soit rejetées. Ce contrôle lexical et les citations ne prouvent pas l'implication logique; toute conclusion contractuelle reste à vérifier humainement.
+- L'interface Assistant permet d'indexer les contrats locaux, d'importer/supprimer ses PDF privés, de poser une question et de consulter réponse, méthode, citations, extraits, source et page.
+- L'analyse image utilise les classes réelles du checkpoint YOLO. Le modèle livré est COCO (80 classes) : seules des catégories de véhicules sont remontées, jamais enregistrées comme `Damage`. Les sorties et masques sont persistés dans `image_analyses`; la route de détection de dommages exige des classes de dommages InsurAI.
+- OCR/NLP alimentent le rapport avec textes extraits et provenance; les règles repèrent dates, mentions simples, montants/devise et références. Les résultats visuels persistés rejoignent aussi le rapport.
+- Guides `RAG_GUIDE.md` et `COMPUTER_VISION_GUIDE.md`, configuration d'environnement, Compose/Dockerfile et migrations sont actualisés.
+
+### Vérifications exécutées
+
+- `backend/.venv/Scripts/python.exe -m pytest -q`: **30 passed** en 36,17 s.
+- `frontend/npm run build`: **réussi**, TypeScript propre et 1 577 modules Vite compilés.
+- `docker compose config --quiet`: **réussi** avec secrets temporaires en variables de processus; aucune valeur secrète n'a été écrite dans le dépôt.
+- Génération réelle Ollama `llama3.2` : **réussie** sur un PDF local existant; la réponse sur la loi 17-99 a été liée à `arrete_1053_06_0.pdf`, page 1, via recouvrement lexical. Index et upload du test temporaires, PDF source inchangé.
+- Embeddings réels chargés depuis le cache local; forme du vecteur observé : 384 dimensions. Aucun téléchargement de modèle exécuté.
+- EasyOCR réel exécuté sur une image locale : méthode `easyocr`, 3 régions détectées (le texte détecté n'a pas été affiché dans la sortie de test).
+- Inférence Ultralytics réelle sur une image du dataset : checkpoint `yolo11n-seg.pt`, 80 classes COCO; détection `motorcycle` observée. `damage_model_available=false` et aucune classe de dommage InsurAI revendiquée.
+- `scripts/validate_annotations.py` (lecture seule) : train 11 621 images/30 046 régions, validation 2 324 images/6 035 régions, soit 1 593 régions hors limites et 131 dépassant 10 px. Sept classes présentes; aucun doublon de basename. Les manifestes signalent 5 groupes inter-splits et 13 groupes exacts à arbitrer.
+
+### Limites et étapes manuelles
+
+- Ollama et ses modèles étaient déjà présents; le serveur répondait lors du test. Sur un autre poste, installer/obtenir explicitement les modèles et démarrer le service. Aucun téléchargement n'a été fait.
+- Le seuil de pertinence/recouvrement doit être calibré avec un jeu de questions-réponses de référence. Le contrôle lexical peut mal associer une paraphrase ou une négation; citations et génération ne valent pas validation de clause.
+- Le dossier annoté n'est toujours pas prêt pour une conversion finale : 1 592 régions hors limites restent à arbitrer après l'exclusion approuvée, les conflits de masques des doublons restent en attente et `reconciliation_decisions.json` est vide. Aucune conversion YOLO appliquée ni aucun entraînement n'a été effectué.
+- PostgreSQL et le démarrage complet Docker n'ont pas été testés; seul le rendu de configuration Compose a été validé. Pas de test E2E navigateur automatisé.
+- La base utilisateur persistante n'a pas été ouverte/reset par la suite; les tests API et les vérifications d'ingestion ont utilisé des fichiers temporaires.

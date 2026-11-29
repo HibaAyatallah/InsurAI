@@ -13,7 +13,7 @@ def test_migration_is_idempotent_and_creates_reviewable_schema(tmp_path, monkeyp
     migrate_database()
     engine = create_engine(settings.database_url)
     inspector = inspect(engine)
-    assert {"users", "claims", "vehicles", "documents", "damages", "insurance_policies", "analysis_reports"} <= set(inspector.get_table_names())
+    assert {"users", "claims", "vehicles", "documents", "damages", "insurance_policies", "analysis_reports", "image_analyses"} <= set(inspector.get_table_names())
     assert {"insured_name"} <= {c["name"] for c in inspector.get_columns("claims")}
     assert {"extraction_status"} <= {c["name"] for c in inspector.get_columns("documents")}
     assert {"coordinates"} <= {c["name"] for c in inspector.get_columns("damages")}

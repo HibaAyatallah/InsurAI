@@ -28,6 +28,15 @@ services:
       OCR_MODEL_DIR: /models/ocr
       EASYOCR_MODULE_PATH: /tmp/easyocr
       YOLO_MODEL_PATH: ${YOLO_MODEL_PATH:-/models/vision/yolo11n-seg.pt}
+      RAG_INDEX_PATH: /data/rag/index.sqlite3
+      RAG_UPLOAD_DIR: /data/rag_uploads
+      RAG_EMBEDDING_MODEL: ${RAG_EMBEDDING_MODEL:-intfloat/multilingual-e5-small}
+      RAG_LLM_PROVIDER: ${RAG_LLM_PROVIDER:-ollama}
+      RAG_LLM_BASE_URL: ${RAG_LLM_BASE_URL:-http://host.docker.internal:11434}
+      RAG_LLM_MODEL: ${RAG_LLM_MODEL:-llama3.2}
+      RAG_LLM_API_KEY: ${RAG_LLM_API_KEY:-}
+      RAG_MIN_SCORE: ${RAG_MIN_SCORE:-0.30}
+      RAG_ANSWER_OVERLAP_THRESHOLD: ${RAG_ANSWER_OVERLAP_THRESHOLD:-0.55}
     ports:
       - "8000:8000"
     volumes:
@@ -35,6 +44,9 @@ services:
       - ./data/raw/insurance_documents:/data/insurance_documents:ro
       - ./storage/ocr_models:/models/ocr:ro
       - ./storage/vision_models:/models/vision:ro
+      - ./storage/rag:/data/rag
+      - ./storage/rag_uploads:/data/rag_uploads
+      - ${HF_CACHE_DIR:-${USERPROFILE}/.cache/huggingface}:/root/.cache/huggingface:ro
     depends_on:
       db:
         condition: service_healthy

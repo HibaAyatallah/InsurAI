@@ -6,13 +6,13 @@ Plateforme d'assistance à la gestion de sinistres automobiles. Cette version fo
 
 - Authentification par compte et jeton bearer signé, mots de passe hachés avec scrypt et séparation des dossiers par propriétaire.
 - CRUD complet des sinistres, véhicules associés, pagination, validation métier et pièces jointes PDF/JPEG/PNG/WebP contrôlées (taille, signature, décodage image).
-- Documents consultables et téléchargeables par leur propriétaire. Extraction de la couche texte PDF réelle via PyMuPDF; OCR image EasyOCR seulement si ses poids locaux sont installés (aucun téléchargement implicite).
-- Analyse textuelle par règles transparentes (dates/mentions d'événements, incohérences simples); pas d'inférence de responsabilité.
-- Recherche contractuelle BM25 lexicale sur les PDFs configurés, extraits paginés cités; ce n'est pas une recherche sémantique avec embeddings ni une réponse générative.
-- Agent déterministe qui assemble les champs, pièces manquantes, règles NLP et extraits retrouvés. Rapport enregistré avec sources et validation humaine requise.
-- Inférence YOLO réelle avec poids locaux et Ultralytics configurés. Le checkpoint nano-segmentation livré localement est pré-entraîné COCO, pas encore ajusté aux classes de dommages InsurAI.
+- Documents consultables et téléchargeables par leur propriétaire. Extraction PDF via PyMuPDF et OCR EasyOCR local pour images/pages scannées si les poids sont disponibles (aucun téléchargement implicite).
+- Analyse textuelle par règles transparentes (dates, mentions, montants, références); pas d'inférence de causalité ou de responsabilité.
+- RAG hybride BM25 + embeddings `multilingual-e5-small` avec index SQLite persistant, ingestion PDF/OCR, citations fichier/page et génération Ollama ou OpenAI-compatible. La validation est faite affirmation par affirmation, vérifie la provenance et le lien lexical avec la question, et isole les éléments non confirmés; elle reste heuristique et n'est pas une preuve logique.
+- Agent d'aide à la revue qui assemble les champs, les extraits OCR persistés, les règles NLP, les résultats visuels persistés et les extraits RAG. Rapport enregistré avec provenance et validation humaine requise.
+- Inférence YOLO réelle avec poids locaux et Ultralytics. Le checkpoint fourni est COCO : présence de véhicules uniquement, pas de classification des dommages InsurAI.
 - Dashboard, pages dossiers, documents, rapports et paramètres alimentés par les réponses API.
-- Modèles SQLAlchemy : `User`, `Claim`, `Vehicle`, `Document`, `Damage`, `InsurancePolicy`, `AnalysisReport`; migration Alembic additive et idempotente.
+- Modèles SQLAlchemy : `User`, `Claim`, `Vehicle`, `Document`, `Damage`, `InsurancePolicy`, `AnalysisReport`, `ImageAnalysis`; migrations Alembic additives et idempotentes.
 - Datasets locaux et outils de revue Car Damage conservés. Aucune annotation source n'est modifiée. La conversion YOLO et l'entraînement restent bloqués par l'arbitrage non terminé des anomalies/duplicats déjà documentés.
 
 Voir [PROJECT_AUDIT.md](PROJECT_AUDIT.md) pour les constats de départ et [ARCHITECTURE.md](ARCHITECTURE.md) pour les composants et limites.
@@ -36,13 +36,10 @@ storage/uploads/                              Fichiers reçus par l'API
 
 ```powershell
 cd backend
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-$env:AUTH_SECRET = (python -c "import secrets; print(secrets.token_urlsafe(48))")
-uvicorn app.main:app --reload
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
+
+Cette commande utilise l'environnement Python 3.12 présent dans ce dépôt. Pour créer un nouvel environnement, utiliser Python 3.12, installer `requirements.txt`, puis `requirements-rag.txt`; l'installation d'un nouveau PyTorch peut être volumineuse.
 
 L'API est sur <http://localhost:8000>, OpenAPI sur <http://localhost:8000/docs>, santé sur <http://localhost:8000/api/v1/health>. SQLite local est utilisé par défaut; Alembic initialise/complète son schéma au démarrage. En environnement de développement, un secret aléatoire de processus est généré s'il n'est pas fourni et les jetons expirent au redémarrage. Configurez `AUTH_SECRET` explicitement pour conserver les sessions et toujours en production.
 
@@ -57,7 +54,7 @@ $authSecret = python -c "import secrets; print(secrets.token_urlsafe(48))"
 docker compose up --build
 ```
 
-Compose démarre PostgreSQL 16, applique les migrations avant de servir l'API et publie l'interface sur <http://localhost:5173>. Les documents PDF et les poids EasyOCR/YOLO sous `storage/` sont montés en lecture seule; ils ne sont pas copiés dans l'image et aucun modèle n'est téléchargé au démarrage. EasyOCR s'exécute sur CPU. YOLO utilise CUDA si l'override GPU est activé et que Docker Desktop expose le GPU; sinon il reste utilisable sur CPU.
+Compose démarre PostgreSQL 16, applique les migrations avant de servir l'API et publie l'interface sur <http://localhost:5173>. Les documents PDF, les poids OCR/YOLO et le cache Hugging Face local sont montés; l'index RAG reste dans `storage/rag/`. Aucun modèle n'est téléchargé au démarrage. Pour joindre Ollama depuis Docker, le fournisseur est configuré vers `host.docker.internal`; l'hôte doit exposer Ollama à Docker et `RAG_LLM_BASE_URL` peut être ajustée dans `.env`. EasyOCR s'exécute sur CPU. YOLO utilise CUDA si l'override GPU est activé et que Docker Desktop expose le GPU; sinon il reste utilisable sur CPU.
 
 ```powershell
 # Mode CPU (fonctionne aussi avec le wheel PyTorch CUDA si aucun GPU conteneur n'est disponible)
@@ -73,13 +70,12 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
 
 ```powershell
 cd frontend
-npm install
 npm run dev
 ```
 
-Par défaut, le navigateur contacte `http://localhost:8000`. Pour une autre URL, définir `VITE_API_URL` avant `npm run dev` (racine de l'API, sans `/api/v1`). Le frontend fonctionne après l'inscription d'un compte sur la page d'accueil.
+Par défaut, le navigateur contacte `http://localhost:8000`. Pour une autre URL, définir `VITE_API_URL` avant `npm run dev` (racine de l'API, sans `/api/v1`). Le frontend fonctionne après l'inscription d'un compte sur la page d'accueil. Avant l'Assistant, démarrer Ollama avec `ollama serve` si le service est arrêté; sur le PC audité `llama3.2` est déjà installé. Dans la page Assistant, lancer **Indexer les contrats locaux** avant la première question.
 
-Les versions de base et IA sont épinglées pour aligner le venv Windows et Docker. Pour installer les runtimes IA localement sous Windows, depuis `backend`, installer d'abord la paire PyTorch/TorchVision correspondant au CUDA local depuis l'index PyTorch, puis `pip install -r requirements-ai.txt`. Le code EasyOCR désactive les téléchargements; YOLO reçoit un chemin local et vérifie que le fichier existe avant chargement.
+Les versions de base et IA sont épinglées pour aligner le venv Windows et Docker. Pour installer les runtimes vision/OCR localement, installer la paire PyTorch/TorchVision correspondant au CUDA local puis `pip install -r requirements-ai.txt`. Pour installer seulement la bibliothèque des embeddings RAG : `pip install -r requirements-rag.txt`. Les modèles sont chargés depuis le cache local; l'application ne les télécharge pas.
 
 ## Variables de configuration
 
@@ -91,12 +87,18 @@ Les versions de base et IA sont épinglées pour aligner le venv Windows et Dock
 | `STORAGE_DIR` | `../storage/uploads` depuis `backend` | Dépôt des uploads |
 | `MAX_UPLOAD_SIZE` | `20971520` | Limite d'upload, octets |
 | `ALLOWED_ORIGINS` | `http://localhost:5173` | Origines CORS, séparées par virgules |
-| `INSURANCE_DOCS_DIR` | `../data/raw/insurance_documents` depuis `backend` | PDFs sources de recherche BM25 |
+| `INSURANCE_DOCS_DIR` | `../data/raw/insurance_documents` depuis `backend` | PDFs sources partagés à indexer explicitement |
 | `OCR_MODEL_DIR` | `../storage/ocr_models` depuis `backend` | Poids EasyOCR locaux, sans téléchargement automatique |
-| `YOLO_MODEL_PATH` | Non configuré | Chemin d'un poids YOLO-Segmentation fourni et validé séparément |
+| `YOLO_MODEL_PATH` | `../storage/vision_models/yolo11n-seg.pt` localement | Poids COCO pour présence de véhicules; ne reconnaît pas les dégâts InsurAI |
 | `VITE_API_URL` | `http://localhost:8000` | Racine de l'API vue par le navigateur |
+| `RAG_INDEX_PATH` | `../storage/rag/index.sqlite3` | Index vectoriel persistant |
+| `RAG_UPLOAD_DIR` | `../storage/rag_uploads` | PDFs RAG privés téléversés par compte |
+| `RAG_EMBEDDING_MODEL` | `intfloat/multilingual-e5-small` | Embeddings multilingues locaux |
+| `RAG_MIN_SCORE` / `RAG_ANSWER_OVERLAP_THRESHOLD` | `0.30` / `0.80` | Seuil de recherche et recouvrement lexical minimal (plancher 0.80) pour valider une affirmation |
+| `RAG_LLM_PROVIDER` / `RAG_LLM_MODEL` | `ollama` / `llama3.2` | Modèle de génération local par défaut |
+| `RAG_LLM_BASE_URL` / `RAG_LLM_API_KEY` | `http://localhost:11434` / vide | Endpoint du modèle; clé seulement pour un fournisseur compatible |
 
-Un `.env.example` racine sert au lancement Compose et peut être copié dans `backend/.env` pour le backend local. `frontend/.env.example` configure l'URL API de Vite. Ne jamais versionner de secret réel.
+Le `.env.example` racine sert au lancement Compose. Pour l'exécution locale, garder les chemins de modèle locaux, par exemple `YOLO_MODEL_PATH=../storage/vision_models/yolo11n-seg.pt` et `RAG_LLM_BASE_URL=http://localhost:11434`. `frontend/.env.example` configure l'URL API de Vite. Ne jamais versionner de secret réel.
 
 ## Endpoints principaux
 
@@ -118,15 +120,20 @@ Tous les endpoints métier sont sous `/api/v1`; sauf santé et inscription/conne
 | `POST` | `/claims/{id}/analyze` | Générer/persister une revue déterministe avec citations |
 | `GET` | `/claims/{id}/reports`, `/reports` | Consulter les rapports |
 | `POST` | `/rag/search` | Recherche `{ "query": "..." }` dans les contrats locaux |
+| `GET` | `/rag/health`, `/rag/documents` | État et documents indexés visibles par le compte |
+| `POST` | `/rag/ingest` | Indexer les PDF locaux ou téléverser un document privé |
+| `POST` | `/rag/query` | Recherche hybride, réponse générée et citations vérifiables |
+| `DELETE` | `/rag/documents/{document_id}` | Supprimer un PDF privé et ses vecteurs |
+| `POST` / `GET` | `/documents/{id}/analyze-image`, `/image-analyses` | Analyser une image et lire les résultats sauvegardés |
 
 ## IA : état et limites
 
-- **Computer Vision** : adaptateur Ultralytics qui retourne les classes, scores, boîtes et polygones réels du modèle fourni. Sans modèle de dommages entraîné/validé, la détection n'est pas disponible. Les annotations Car Damage sont des polygones personnalisés et leur réconciliation reste en attente; aucun mapping de classe arbitraire, conversion définitive ou entraînement n'a été lancé.
-- **OCR** : extraction PDF textuelle opérationnelle. Pour OCR d'image/PDF scanné, installer l'extra `backend/requirements-ai.txt`, placer manuellement les poids EasyOCR dans `storage/ocr_models/`, puis appeler l'endpoint; les téléchargements automatiques sont désactivés.
-- **NLP** : règles heuristiques pour repérer des dates/mentions incohérentes, sans modèle Transformers ni conclusions de responsabilité.
-- **RAG** : BM25 sur les pages PDF réelles avec fichier/page/extrait. Pas d'embeddings, de vecteur FAISS/Chroma, de génération LLM ni de décision contractuelle. Pour évoluer vers une recherche sémantique/génération LangChain, il faut sélectionner et configurer explicitement des modèles, puis évaluer citations et réponses.
+- **Computer Vision** : YOLO11n-seg COCO a été chargé et exécuté en smoke test sur une image temporaire, et expose 80 classes COCO sans aucune classe de dommage InsurAI. Aucune photo d'origine n'était présente dans `data/raw/car_damage/image/` pendant ce contrôle; l'inférence sur une photo réelle n'est donc pas validée. L'endpoint de dégâts refuse tout modèle sans classe InsurAI. Les annotations décrites dans les rapports restent à arbitrer avant entraînement. Voir [COMPUTER_VISION_GUIDE.md](COMPUTER_VISION_GUIDE.md).
+- **OCR** : PyMuPDF extrait les PDF texte et EasyOCR local est installé avec ses poids; un smoke test réel sur une image temporaire a lu « SINISTRE ASSURANCE / 10 JOUF » au lieu de « JOURS », donc l'OCR fonctionne mais peut faire des erreurs. Aucun poids n'est téléchargé. Les pages OCR indisponibles sont signalées sans inventer de texte.
+- **NLP** : règles explicites pour extraire dates, montants avec devise, références et mentions simples depuis les déclarations et textes OCR persistés; aucune causalité ni responsabilité n'est inférée.
+- **RAG** : embeddings `intfloat/multilingual-e5-small` du cache local, recherche hybride cosinus/BM25 et index SQLite persistant avec page/provenance. La génération réelle Ollama `llama3.2:latest` a été testée; le validateur sélectionne les affirmations pertinentes étayées et signale séparément les autres. Le contrôle lexical n'est pas une preuve logique. Voir [RAG_GUIDE.md](RAG_GUIDE.md).
 - **Agent** : orchestration déterministe des composants disponibles; identifie des pièces minimales manquantes et propose des vérifications. Pas de LangGraph ni d'autonomie d'indemnisation dans cette version.
-- Pas d'entraînement de modèle réalisé. Pas de métriques de performance revendiquées.
+- Aucun entraînement de modèle de dommages n'a été réalisé. Pas de métriques de performance revendiquées.
 
 ## Tests et vérifications
 
@@ -137,7 +144,7 @@ cd ..\frontend
 npm run build
 ```
 
-Tests backend actuels : authentification et cloisonnement, CRUD, validation, upload/limites/signature, téléchargement, extraction PDF, recherche avec citations, rapport agent, configuration/métadonnées des modèles et migrations. Les tests de recherche utilisent les contrats PDF présents sous `data/raw/insurance_documents/`. Un test PostgreSQL réel exige un serveur Postgres; le dialecte d'URL seul ne suffit pas à le valider.
+Dernière vérification : `pytest tests -q` : 58 réussis, 1 avertissement non bloquant; `npm run build` réussi; smoke test HTTP santé/CORS réussi sur une base temporaire. L'intégration E5 et les essais Llama utilisent une copie temporaire de l'index. Une génération réelle Ollama répond à la question de référence page 11 avec citation exacte. Un second essai réel a détecté une clause vraie mais hors sujet; le garde-fou la marque désormais non confirmée et demande une recherche complémentaire. OCR EasyOCR réel a lu une image temporaire avec une erreur sur un mot. YOLO a tourné sur une image temporaire vierge seulement pour vérifier chargement et classes; aucune photo de dataset réelle n'est disponible. Aucun entraînement n'a eu lieu.
 
 ## Données et confidentialité
 
@@ -150,3 +157,13 @@ Les jeux originaux restent sous `data/raw/` et sont ignorés par Git. Le rapport
 - Pas d'E2E navigateur automatisé. La compilation TypeScript/Vite et les endpoints via FastAPI TestClient sont vérifiés.
 - L'interface représente les statuts et donne accès aux opérations supportées par l'API; aucun dashboard Power BI ou modèle IA non disponible n'est simulé.
 - Le dataset Car Damage a encore des anomalies et groupes de doublons à arbitrer selon `data/processed/car_damage_review/`. La conversion et l'entraînement attendent la validation finale déjà convenue.
+
+## Scénario de démonstration (5 à 7 minutes)
+
+1. Se connecter avec un compte de démonstration préparé par l'équipe (ne pas exposer un compte personnel devant le jury).
+2. Ouvrir **Sinistres**, créer un dossier avec les informations de démonstration clairement identifiées comme telles, puis le consulter.
+3. Ajouter un PDF de constat fourni pour la soutenance; lancer **Extraire** et montrer le texte/source conservés. Ne pas présenter les champs extraits comme confirmés.
+4. Ouvrir **Assistant**, indexer les contrats locaux si nécessaire, demander : « Selon la page 11 du document CG_AssurAuto_Plus, où sont mentionnées les garanties souscrites ? »
+5. Montrer la réponse Llama avec `CG_AssurAuto_Plus...pdf`, page 11 et l'extrait exact. Signaler toute ligne « À vérifier » et vérifier la clause dans le PDF.
+6. Dans **Documents et images**, si une vraie photo d'essai approuvée est disponible, lancer **Analyser l'image** et montrer les détections de véhicule séparément des dommages; le modèle COCO actuel ne reconnaît pas les sept classes de dégâts.
+7. Générer le rapport d'aide à la revue et conclure que la décision reste humaine.

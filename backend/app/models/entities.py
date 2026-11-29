@@ -45,6 +45,7 @@ class Claim(Base):
     documents: Mapped[list["Document"]] = relationship(back_populates="claim", cascade="all, delete-orphan")
     damages: Mapped[list["Damage"]] = relationship(back_populates="claim", cascade="all, delete-orphan")
     reports: Mapped[list["AnalysisReport"]] = relationship(back_populates="claim", cascade="all, delete-orphan")
+    image_analyses: Mapped[list["ImageAnalysis"]] = relationship(back_populates="claim", cascade="all, delete-orphan")
 
 
 class Vehicle(Base):
@@ -111,3 +112,15 @@ class AnalysisReport(Base):
     confidence: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     claim: Mapped[Claim] = relationship(back_populates="reports")
+
+
+class ImageAnalysis(Base):
+    __tablename__ = "image_analyses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    claim_id: Mapped[int] = mapped_column(ForeignKey("claims.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    analysis_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    results: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    claim: Mapped[Claim] = relationship(back_populates="image_analyses")

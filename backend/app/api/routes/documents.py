@@ -7,11 +7,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.ocr.service import OCRUnavailable, extract_document
-from app.ai.vision.service import ModelUnavailable, detect_damages
+from app.ai.vision.service import ModelUnavailable, analyze_image, detect_damages
 from app.core.config import settings
 from app.core.security import get_current_user
 from app.db.session import get_db
-from app.models import Claim, Damage, Document, User
+from app.models import Claim, Damage, Document, ImageAnalysis, User
 from app.schemas.analysis import DocumentListRead
 
 logger = logging.getLogger(__name__)
@@ -106,3 +106,34 @@ def run_damage_detection(document_id: int, db: Session = Depends(get_db), user: 
     db.commit()
     return {"document_id": document.id, "model_configured": True, "detections": saved,
             "note": "Résultat du modèle configuré; à vérifier par le gestionnaire. Une liste vide ne signifie pas absence de dommage."}
+
+
+@router.post("/{document_id}/analyze-image", status_code=status.HTTP_201_CREATED)
+def analyze_uploaded_image(document_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    document = _get_owned_document(document_id, db, user)
+    if not document.content_type.startswith("image/"):
+        raise HTTPException(status_code=415, detail="L'analyse visuelle nécessite une image")
+    path = Path(document.stored_path).resolve()
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Fichier image stocké introuvable")
+    try:
+        result = analyze_image(path)
+    except ModelUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    analysis_type = "vehicle_and_damage" if result["damage_model_available"] else "vehicle_presence_only"
+    row = ImageAnalysis(claim_id=document.claim_id, document_id=document.id, analysis_type=analysis_type,
+                        model_name=result["model_name"], results=result)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "document_id": row.document_id, "analysis_type": row.analysis_type,
+            "model_name": row.model_name, "results": row.results, "created_at": row.created_at}
+
+
+@router.get("/{document_id}/image-analyses")
+def list_image_analyses(document_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    _get_owned_document(document_id, db, user)
+    rows = db.scalars(select(ImageAnalysis).where(ImageAnalysis.document_id == document_id)
+                      .order_by(ImageAnalysis.created_at.desc())).all()
+    return [{"id": row.id, "document_id": row.document_id, "analysis_type": row.analysis_type,
+             "model_name": row.model_name, "results": row.results, "created_at": row.created_at} for row in rows]
