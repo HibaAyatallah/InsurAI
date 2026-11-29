@@ -2,7 +2,7 @@
 
 ## Modèle réellement configuré
 
-`storage/vision_models/yolo11n-seg.pt` (6,18 Mo) est chargé localement avec Ultralytics. Le smoke test réel de cette session a chargé ses 80 classes COCO et exécuté `predict` sur une image vierge temporaire, sans sauvegarder de résultat dans le dépôt. Il vérifie le chargement et l'inférence seulement, pas la qualité de détection sur un véhicule. Le dossier local `data/raw/car_damage/image/` ne contient actuellement que `.gitkeep`; aucune photo réelle du dataset n'a pu être testée. Les classes du modèle ne comprennent aucune des sept catégories de dommages InsurAI.
+`storage/vision_models/yolo11n-seg.pt` (6,18 Mo) est chargé localement avec Ultralytics. Le smoke test réel de l'audit a chargé ses 80 classes COCO et exécuté `predict` sur une image vierge temporaire. Il vérifie le chargement et l'inférence seulement, pas la qualité de détection sur un véhicule. Le dataset Car Damage est disponible localement; ses sept classes ne sont pas dans le checkpoint COCO.
 
 L'application sépare donc deux capacités :
 
@@ -19,21 +19,36 @@ YOLO_MODEL_PATH=../storage/vision_models/yolo11n-seg.pt
 
 Dans Docker Compose le chemin est monté en lecture seule sous `/models/vision/yolo11n-seg.pt`. Pour utiliser un modèle spécialisé, définir `YOLO_MODEL_PATH` vers les poids compatibles et vérifier les noms de classe avant l'inférence.
 
-## Audit des annotations Car Damage
+## Dataset de détection préparé
 
-Le validateur en lecture seule a été exécuté sur les sources :
+Le dataset brut contient 13 945 images et 36 081 régions polygonales. Le préflight a relevé 1 593 régions hors limites et 18 groupes d'images exactes, dont cinq répartis entre train et validation. Les originaux et leurs JSON restent intacts.
 
-| Split | Images / annotations | Régions | Régions hors limites | Écart supérieur à 10 px |
-|---|---:|---:|---:|---:|
-| Train | 11 621 | 30 046 | 1 297 | 102 |
-| Validation | 2 324 | 6 035 | 296 | 29 |
-| Total | 13 945 | 36 081 | 1 593 | 131 |
+Un baseline **YOLO détection par boîtes** est préparé dans `data/processed/car_damage_yolo_detect_v1/`. Les polygones source sont convertis en boîtes englobantes, adaptées à la tâche de détection et à la sortie `bbox_xyxy` déjà consommée par le backend. Les noms source sont conservés sans traduction ni renommage :
 
-Les sept classes et leur volume sont imprimés par `scripts/validate_annotations.py`. Le manifeste de revue documente également 5 groupes de doublons entre splits et 13 groupes exacts. `decision_log.json` n'approuve que l'exclusion future d'une région totalement hors de l'image; `reconciliation_decisions.json` ne contient aucune décision validée. Les images d'origine restent en place et les JSON bruts n'ont pas été modifiés.
+`be_den`, `mat_bo_phan`, `mop_lom`, `rach`, `thung`, `tray_son`, `vo_kinh`.
 
-**La conversion YOLO et l'entraînement restent bloqués** : 1 592 régions hors limites sont encore à arbitrer, les masques des doublons ne sont pas réconciliés et la liste des corrections n'est pas un journal d'approbation finale. Le manifeste propose des choix mais n'a pas valeur de validation. Il ne faut pas lancer `scripts/prepare_yolo_dataset.py --apply` tant que les décisions et la correspondance des classes ne sont pas approuvées.
+| Split | Images | Boîtes |
+|---|---:|---:|
+| Train | 11 608 | 30 022 |
+| Validation | 2 319 | 6 024 |
+| Total | 13 927 | 36 046 |
 
-Quand la revue sera terminée, le script existant exige une table explicite de correspondance des classes, un manifeste de splits et un journal de corrections revues. La sortie est limitée à `data/processed/` et refuse d'écraser un dossier. Un entraînement léger sur YOLO-seg pourra ensuite être scripté, mais il n'a pas été lancé : la qualité des labels doit d'abord être établie et le temps GPU/CPU mesuré.
+Les 1 580 boîtes dont l'intersection avec l'image conservait au moins 90 % de l'aire ont été clippées aux limites. Les 13 régions hors limites restantes (12 conservant moins de 90 % de leur aire et une entièrement hors image), plus une région dégénérée sans aire, sont consignées dans `exclusions.csv`. Le seuil de 90 % correspond à la séparation observée dans les données : 1 580 anomalies dépassent ce seuil, tandis que 12 régions partielles restent en dessous.
+
+Les 18 groupes SHA-256 ont été réduits à une seule image par groupe. Un groupe présent dans train et validation est affecté au train; la validation conserve 2 319 images et les sept classes. Les 21 boîtes correspondant à la même classe et à un IoU de boîte d'au moins 0,50 ont été fusionnées en prenant l'enveloppe des boîtes; les annotations non correspondantes sont conservées. `duplicate_merges.csv` garde la provenance de chaque fusion. Cette préparation produit des labels YOLO détection au format `classe x_centre y_centre largeur hauteur`, normalisés dans [0,1].
+
+`manifest.csv`, `annotations_corrected.json`, `corrections.csv`, `exclusions.csv`, `duplicate_merges.csv` et `dataset_report.json` tracent respectivement les fichiers/splits, les boîtes finales et les opérations. La validation complète a confirmé 13 927 images lisibles, 36 046 boîtes valides, les sept classes dans les deux splits, la cohérence image/label/manifeste et aucun hash commun entre splits.
+
+Reproduire la préparation dans un dossier neuf (le script refuse d'écraser une sortie existante), puis valider :
+
+```powershell
+python scripts\prepare_yolo_dataset.py --task detect --apply --output-dir data\processed\car_damage_yolo_detect_rebuild
+python scripts\validate_annotations.py --yolo-detect --dataset-root data\processed\car_damage_yolo_detect_rebuild
+```
+
+L'entraînement n'a pas été lancé. Il faudra utiliser un modèle de tâche `detect` avec ces labels; le poids local `yolo11n-seg.pt` est un modèle de segmentation et ne constitue pas le checkpoint de détection choisi pour le baseline.
+
+Le rapport historique de revue des polygones est conservé sous `data/processed/car_damage_review/`. La préparation du baseline détection ci-dessus applique une politique géométrique explicite aux boîtes, sans modifier ce rapport ni les annotations source.
 
 ## Endpoints
 

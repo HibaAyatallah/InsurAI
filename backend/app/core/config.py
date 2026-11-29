@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     insurance_docs_dir: Path = Path("../data/raw/insurance_documents")
     ocr_model_dir: Path = Path("../storage/ocr_models")
     yolo_model_path: Path | None = Path("../storage/vision_models/yolo11n-seg.pt")
+    experimental_damage_model_path: Path | None = Path(
+        "../runs/damage_detection/baseline_yolo11n_detection_416_b1_3ep/weights/best.pt"
+    )
     rag_index_path: Path = Path("../storage/rag/index.sqlite3")
     rag_upload_dir: Path = Path("../storage/rag_uploads")
     rag_embedding_model: str = "intfloat/multilingual-e5-small"

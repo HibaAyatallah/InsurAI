@@ -7,6 +7,8 @@ Exit status is 1 when any structural or geometric issue is found.
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import math
 import sys
@@ -22,6 +24,100 @@ SPLITS = (
     ("train", "0Train_via_annos.json", Path("image") / "image"),
     ("validation", "0Val_via_annos.json", Path("validation") / "validation"),
 )
+
+
+def validate_yolo_detection(dataset_root: Path) -> int:
+    """Validate a prepared Ultralytics YOLO detection dataset and its manifest."""
+    config = dataset_root / "data.yaml"
+    manifest = dataset_root / "manifest.csv"
+    if not config.is_file() or not manifest.is_file():
+        print("ERREUR: data.yaml ou manifest.csv absent.", file=sys.stderr)
+        return 2
+    try:
+        names_line = next(line for line in config.read_text(encoding="utf-8").splitlines() if line.startswith("names:"))
+        names = json.loads(names_line.partition(":")[2].strip())
+    except (StopIteration, json.JSONDecodeError, OSError) as exc:
+        print(f"ERREUR: liste de classes YAML invalide: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(names, list) or not names or len(set(names)) != len(names):
+        print("ERREUR: les classes doivent être une liste non vide sans doublon.", file=sys.stderr)
+        return 2
+    try:
+        with manifest.open("r", encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+    except OSError as exc:
+        print(f"ERREUR: manifeste illisible: {exc}", file=sys.stderr)
+        return 2
+    manifest_images = {row.get("image", ""): row for row in rows}
+    issues: list[str] = []
+    class_counts: dict[str, Counter[int]] = {"train": Counter(), "validation": Counter()}
+    seen_hashes: dict[str, str] = {}
+    for split in ("train", "validation"):
+        image_dir, label_dir = dataset_root / "images" / split, dataset_root / "labels" / split
+        if not image_dir.is_dir() or not label_dir.is_dir():
+            issues.append(f"dossiers images/labels absents pour {split}")
+            continue
+        images = sorted(path for path in image_dir.rglob("*") if path.is_file())
+        labels = {path.relative_to(label_dir).with_suffix("").as_posix() for path in label_dir.rglob("*.txt")}
+        image_stems = {path.relative_to(image_dir).with_suffix("").as_posix() for path in images}
+        if labels != image_stems:
+            issues.append(f"{split}: différence images/labels ({len(image_stems-labels)} labels manquants, {len(labels-image_stems)} labels sans image)")
+        for image_path in images:
+            rel_image = image_path.relative_to(dataset_root).as_posix()
+            rel_label = (Path("labels") / split / image_path.relative_to(image_dir).with_suffix(".txt")).as_posix()
+            row = manifest_images.get(rel_image)
+            if row is None or row.get("label") != rel_label or row.get("split") != split:
+                issues.append(f"entrée manifeste absente/incohérente: {rel_image}")
+            try:
+                with Image.open(image_path) as image:
+                    image.verify()
+            except Exception as exc:
+                issues.append(f"image illisible {rel_image}: {type(exc).__name__}")
+                continue
+            digest = hashlib.sha256(image_path.read_bytes()).hexdigest()
+            if digest in seen_hashes and seen_hashes[digest] != split:
+                issues.append(f"doublon inter-splits: {rel_image} et {seen_hashes[digest]}")
+            seen_hashes[digest] = split
+            label_path = dataset_root / rel_label
+            try:
+                lines = [line.split() for line in label_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            except OSError:
+                issues.append(f"label absent: {rel_label}")
+                continue
+            if row and int(row.get("annotation_count", -1)) != len(lines):
+                issues.append(f"nombre d'annotations manifeste incohérent: {rel_label}")
+            for line_number, parts in enumerate(lines, start=1):
+                try:
+                    if len(parts) != 5:
+                        raise ValueError("5 champs attendus")
+                    class_id = int(parts[0])
+                    values = [float(value) for value in parts[1:]]
+                    if not 0 <= class_id < len(names) or not all(math.isfinite(value) for value in values):
+                        raise ValueError("classe ou valeur non finie invalide")
+                    xc, yc, width, height = values
+                    if width <= 0 or height <= 0 or xc - width/2 < -1e-6 or yc - height/2 < -1e-6 or xc + width/2 > 1+1e-6 or yc + height/2 > 1+1e-6:
+                        raise ValueError("boîte normalisée hors [0,1]")
+                    class_counts[split][class_id] += 1
+                except ValueError as exc:
+                    issues.append(f"label invalide {rel_label}:{line_number}: {exc}")
+    if set(manifest_images) != {row.get("image", "") for row in rows} or len(rows) != len(manifest_images):
+        issues.append("chemins d'image dupliqués dans le manifeste")
+    actual_images = {f"images/{split}/{p.relative_to(dataset_root / 'images' / split).as_posix()}"
+                     for split in ("train", "validation")
+                     for p in (dataset_root / "images" / split).rglob("*") if p.is_file()}
+    if set(manifest_images) != actual_images:
+        issues.append(f"manifeste/images différents ({len(set(manifest_images)-actual_images)} entrées excédentaires, {len(actual_images-set(manifest_images))} manquantes)")
+    print(f"images={len(actual_images)} classes={len(names)} annotations={sum(sum(c.values()) for c in class_counts.values())}")
+    print("classes:", json.dumps({names[i]: {split: class_counts[split][i] for split in class_counts}
+                                   for i in range(len(names))}, ensure_ascii=False))
+    print("splits:", json.dumps({split: sum(row.get("split") == split for row in rows) for split in ("train", "validation")}))
+    if issues:
+        print(f"ÉCHEC: {len(issues)} problème(s)")
+        for issue in issues[:50]:
+            print(" -", issue)
+        return 1
+    print("VALIDATION YOLO-DETECTION RÉUSSIE: classes, fichiers, boîtes, manifeste et séparation des doublons conformes.")
+    return 0
 
 
 def safe_filename(name: Any) -> bool:
@@ -49,8 +145,12 @@ def main() -> int:
                         help="Dossier car_damage (par défaut : data/raw/car_damage).")
     parser.add_argument("--details", action="store_true",
                         help="Afficher chaque problème de structure ou polygone hors limites.")
+    parser.add_argument("--yolo-detect", action="store_true",
+                        help="Valider un dataset YOLO détection préparé (data.yaml, images, labels et manifeste).")
     args = parser.parse_args()
     dataset_root = args.dataset_root.resolve()
+    if args.yolo_detect:
+        return validate_yolo_detection(dataset_root)
     if not dataset_root.is_dir():
         print(f"ERREUR: dossier absent: {dataset_root}", file=sys.stderr)
         return 2

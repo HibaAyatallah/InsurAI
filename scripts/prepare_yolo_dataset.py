@@ -1,9 +1,9 @@
-"""Prepare a YOLO Segmentation directory, with dry-run as the safe default.
+"""Prepare YOLO segmentation or detection data, with dry-run as safe default.
 
-This converts custom polygon JSON into normalized YOLO-seg label rows. It never
-trains a model, changes/clips coordinates, edits annotations, or writes to raw/.
-An explicit class-to-ID JSON, a correction log, --apply, a clean destination,
-and a reviewed split manifest (when needed) are required before any output.
+The segment task preserves the original polygon conversion safeguards. The
+detect task derives bounding boxes, clips only boxes retaining the configured
+minimum area, merges matching boxes only across exact duplicate images, and
+records corrections/exclusions. Neither task trains a model or writes to raw/.
 """
 
 from __future__ import annotations
@@ -103,6 +103,225 @@ def validate_correction_log(path: Path) -> None:
             seen.add(key)
 
 
+def box_iou(left: list[float], right: list[float]) -> float:
+    x1, y1 = max(left[0], right[0]), max(left[1], right[1])
+    x2, y2 = min(left[2], right[2]), min(left[3], right[3])
+    intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    left_area = max(0.0, left[2] - left[0]) * max(0.0, left[3] - left[1])
+    right_area = max(0.0, right[2] - right[0]) * max(0.0, right[3] - right[1])
+    union = left_area + right_area - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def prepare_detection_dataset(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """Prepare YOLO detection labels with audited clipping and exact-image grouping."""
+    image_root = args.image_root.resolve()
+    output_dir = args.output_dir.resolve()
+    processed_root = (PROJECT_ROOT / "data" / "processed").resolve()
+    if not image_root.is_dir():
+        parser.error(f"dossier image absent : {image_root}")
+    if not output_dir.is_relative_to(processed_root):
+        parser.error(f"la sortie doit être sous {processed_root}")
+    if output_dir.exists():
+        parser.error(f"la sortie existe déjà; aucune écriture/écrasement autorisé : {output_dir}")
+    if not 0 < args.minimum_bbox_retention <= 1:
+        parser.error("--minimum-bbox-retention doit être dans ]0,1].")
+    if not 0 < args.duplicate_iou <= 1:
+        parser.error("--duplicate-iou doit être dans ]0,1].")
+
+    split_inputs = (
+        ("train", args.train_json.resolve(), Path("image") / "image"),
+        ("validation", args.validation_json.resolve(), Path("validation") / "validation"),
+    )
+    records: dict[str, dict[str, Any]] = {}
+    image_paths: dict[str, Path] = {}
+    source_split: dict[str, str] = {}
+    source_json: dict[str, str] = {}
+    source_regions: dict[str, list[dict[str, Any]]] = {}
+    classes: set[str] = set()
+    for split, json_path, relative_dir in split_inputs:
+        if not json_path.is_file():
+            parser.error(f"annotations absentes : {json_path}")
+        raw = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            parser.error(f"la racine des annotations doit être un objet : {json_path}")
+        for name, record in raw.items():
+            if not isinstance(name, str) or Path(name).name != name or name in records:
+                parser.error(f"nom d'image invalide ou répété : {name!r}")
+            if not isinstance(record, dict) or record.get("name") != name or not isinstance(record.get("regions"), list):
+                parser.error(f"annotation illisible : {name}")
+            path = image_root / relative_dir / name
+            if not path.is_file():
+                parser.error(f"image manquante : {path}")
+            for index, region in enumerate(record["regions"]):
+                if not valid_polygon(region):
+                    parser.error(f"polygone structurellement invalide : {name}, région {index}")
+                classes.add(region["class"])
+            key = f"{split}/{name}"
+            records[key] = record
+            image_paths[key] = path
+            source_split[key] = split
+            source_json[key] = str(json_path.relative_to(PROJECT_ROOT))
+            source_regions[key] = record["regions"]
+
+    if args.class_map is None:
+        class_map = {name: i for i, name in enumerate(sorted(classes))}
+    else:
+        try:
+            class_map_raw = json.loads(args.class_map.read_text(encoding="utf-8"))
+            if not isinstance(class_map_raw, dict) or set(class_map_raw) != classes:
+                raise ValueError("le class-map doit couvrir exactement les classes observées")
+            ids = list(class_map_raw.values())
+            if any(not isinstance(v, int) or isinstance(v, bool) for v in ids) or sorted(ids) != list(range(len(ids))):
+                raise ValueError("les IDs doivent être entiers, uniques et contigus à partir de 0")
+            class_map = class_map_raw
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            parser.error(f"class-map invalide : {exc}")
+    names_by_id = [name for name, _ in sorted(class_map.items(), key=lambda item: item[1])]
+
+    hashes: dict[str, list[str]] = defaultdict(list)
+    for key, path in image_paths.items():
+        hashes[sha256_file(path)].append(key)
+    duplicate_groups = [sorted(group) for group in hashes.values() if len(group) > 1]
+    image_rows: list[dict[str, Any]] = []
+    correction_rows: list[dict[str, Any]] = []
+    exclusion_rows: list[dict[str, Any]] = []
+    merge_rows: list[dict[str, Any]] = []
+    prepared_records: list[dict[str, Any]] = []
+    grouped_keys = {key for group in duplicate_groups for key in group}
+    units = [[key] for key in records if key not in grouped_keys] + duplicate_groups
+
+    for unit in sorted(units, key=lambda group: min(group)):
+        unit_splits = {source_split[key] for key in unit}
+        split = "train" if "train" in unit_splits else "validation"
+        canonical = sorted(unit, key=lambda key: (source_split[key] != split, key))[0]
+        canonical_path = image_paths[canonical]
+        with Image.open(canonical_path) as image:
+            width, height = image.size
+            image.verify()
+        candidates: list[dict[str, Any]] = []
+        for key in unit:
+            for region_index, region in enumerate(source_regions[key]):
+                xs = [float(value) for value in region["all_x"]]
+                ys = [float(value) for value in region["all_y"]]
+                original = [min(xs), min(ys), max(xs), max(ys)]
+                clipped = [max(0.0, original[0]), max(0.0, original[1]),
+                           min(float(width), original[2]), min(float(height), original[3])]
+                original_area = max(0.0, original[2] - original[0]) * max(0.0, original[3] - original[1])
+                clipped_area = max(0.0, clipped[2] - clipped[0]) * max(0.0, clipped[3] - clipped[1])
+                retention = clipped_area / original_area if original_area else 0.0
+                out_of_bounds = clipped != original
+                if original_area <= 0 or clipped_area <= 0 or (out_of_bounds and retention < args.minimum_bbox_retention):
+                    exclusion_rows.append({
+                        "source_image": str(image_paths[key].relative_to(PROJECT_ROOT)),
+                        "source_split": source_split[key], "region_index": region_index,
+                        "class": region["class"], "original_bbox_xyxy": json.dumps(original),
+                        "clipped_bbox_xyxy": json.dumps(clipped),
+                        "bbox_area_retention": f"{retention:.8f}",
+                        "reason": ("degenerate_bbox" if original_area <= 0 else
+                                   "fully_outside_image" if clipped_area <= 0 else
+                                   "clipping_retains_less_than_threshold"),
+                        "threshold": f"{args.minimum_bbox_retention:.4f}",
+                    })
+                    continue
+                if out_of_bounds:
+                    correction_rows.append({
+                        "source_image": str(image_paths[key].relative_to(PROJECT_ROOT)),
+                        "source_split": source_split[key], "region_index": region_index,
+                        "class": region["class"], "original_bbox_xyxy": json.dumps(original),
+                        "corrected_bbox_xyxy": json.dumps(clipped),
+                        "bbox_area_retention": f"{retention:.8f}",
+                        "action": "clip_bbox_to_image_bounds",
+                    })
+                candidates.append({"class": region["class"], "bbox": clipped,
+                                   "source_image": str(image_paths[key].relative_to(PROJECT_ROOT)),
+                                   "source_split": source_split[key], "region_index": region_index})
+
+        # Deduplicate only across byte-identical source copies; distinct boxes remain.
+        retained: list[dict[str, Any]] = []
+        if len(unit) > 1:
+            for candidate in candidates:
+                match = next((item for item in retained
+                              if item["class"] == candidate["class"]
+                              and item["source_image"] != candidate["source_image"]
+                              and box_iou(item["bbox"], candidate["bbox"]) >= args.duplicate_iou), None)
+                if match is None:
+                    retained.append(candidate)
+                    continue
+                before = list(match["bbox"])
+                match["bbox"] = [min(before[0], candidate["bbox"][0]), min(before[1], candidate["bbox"][1]),
+                                 max(before[2], candidate["bbox"][2]), max(before[3], candidate["bbox"][3])]
+                match["merged_sources"].append(candidate) if "merged_sources" in match else match.update({"merged_sources": [candidate]})
+                merge_rows.append({
+                    "kept_source_image": match["source_image"], "kept_region_index": match["region_index"],
+                    "merged_source_image": candidate["source_image"], "merged_region_index": candidate["region_index"],
+                    "class": candidate["class"], "bbox_iou": f"{box_iou(before, candidate['bbox']):.8f}",
+                    "union_bbox_xyxy": json.dumps(match["bbox"]),
+                    "rule": f"same_sha256_and_class_iou_ge_{args.duplicate_iou:.2f}",
+                })
+        else:
+            retained = candidates
+
+        target_image = output_dir / "images" / split / canonical_path.name
+        target_label = output_dir / "labels" / split / f"{canonical_path.stem}.txt"
+        target_image.parent.mkdir(parents=True, exist_ok=True)
+        target_label.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(canonical_path, target_image)
+        label_lines: list[str] = []
+        out_regions: list[dict[str, Any]] = []
+        for item in retained:
+            x1, y1, x2, y2 = item["bbox"]
+            xc, yc = (x1 + x2) / (2 * width), (y1 + y2) / (2 * height)
+            bw, bh = (x2 - x1) / width, (y2 - y1) / height
+            label_lines.append(f"{class_map[item['class']]} {xc:.8f} {yc:.8f} {bw:.8f} {bh:.8f}")
+            out_regions.append({"class": item["class"], "bbox_xyxy": item["bbox"],
+                                "sources": [{"image": item["source_image"], "split": item["source_split"],
+                                             "region_index": item["region_index"]}] + item.get("merged_sources", [])})
+        target_label.write_text("\n".join(label_lines) + ("\n" if label_lines else ""), encoding="utf-8")
+        source_list = [str(image_paths[key].relative_to(PROJECT_ROOT)) for key in unit]
+        source_splits_list = sorted({source_split[key] for key in unit})
+        image_rows.append({"image": target_image.relative_to(output_dir).as_posix(), "label": target_label.relative_to(output_dir).as_posix(),
+                           "split": split, "source_images": json.dumps(source_list, ensure_ascii=False),
+                           "source_splits": json.dumps(source_splits_list), "source_jsons": json.dumps(sorted({source_json[key] for key in unit})),
+                           "image_sha256": sha256_file(canonical_path), "annotation_count": len(out_regions),
+                           "classes": json.dumps(sorted({item["class"] for item in retained}), ensure_ascii=False)})
+        prepared_records.append({"image": target_image.relative_to(output_dir).as_posix(), "split": split,
+                                 "width": width, "height": height, "regions": out_regions})
+
+    if not prepared_records:
+        parser.error("aucun enregistrement exploitable après le préflight")
+    (output_dir / "data.yaml").write_text(
+        f"path: .\ntrain: images/train\nval: images/validation\nnames: {json.dumps(names_by_id, ensure_ascii=False)}\n",
+        encoding="utf-8",
+    )
+    with (output_dir / "manifest.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(image_rows[0]))
+        writer.writeheader(); writer.writerows(image_rows)
+    for filename, rows in (("corrections.csv", correction_rows), ("exclusions.csv", exclusion_rows), ("duplicate_merges.csv", merge_rows)):
+        fields = list(rows[0]) if rows else ["source_image", "source_split", "region_index", "class", "reason"]
+        with (output_dir / filename).open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader(); writer.writerows(rows)
+    (output_dir / "annotations_corrected.json").write_text(json.dumps({
+        "schema_version": 1, "task": "object_detection", "classes": names_by_id,
+        "regions": prepared_records,
+        "policy": "Images sources immuables; boîtes dérivées des polygones, clipping borné, exclusions et fusions tracés dans les CSV.",
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    summary = Counter(row["split"] for row in image_rows)
+    (output_dir / "dataset_report.json").write_text(json.dumps({
+        "task": "yolo_object_detection", "images": len(image_rows), "regions": sum(r["annotation_count"] for r in image_rows),
+        "images_by_split": dict(summary), "classes": names_by_id,
+        "corrected_regions": len(correction_rows), "excluded_regions": len(exclusion_rows),
+        "duplicate_image_groups": len(duplicate_groups), "duplicate_box_merges": len(merge_rows),
+        "clipping_minimum_bbox_retention": args.minimum_bbox_retention,
+        "duplicate_matching_iou": args.duplicate_iou,
+        "split_policy": "Affectation train prioritaire pour chaque groupe SHA-256; annotations fusionnées et copies redondantes omises.",
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Dataset YOLO-détection préparé : {len(image_rows)} images, {sum(r['annotation_count'] for r in image_rows)} boîtes")
+    print(f"splits={dict(summary)} corrections={len(correction_rows)} exclusions={len(exclusion_rows)} groupes_doublons={len(duplicate_groups)} fusions={len(merge_rows)}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image-root", type=Path, default=RAW_ROOT,
@@ -119,7 +338,19 @@ def main() -> int:
                         help="Doit rester dans data/processed et ne pas exister au moment de l'écriture.")
     parser.add_argument("--apply", action="store_true",
                         help="Écrire les labels et copies d'images dans data/processed. Sans ce flag : simulation uniquement.")
+    parser.add_argument("--task", choices=("segment", "detect"), default="segment",
+                        help="Format YOLO à produire. detect prépare des boîtes et applique le nettoyage audité.")
+    parser.add_argument("--minimum-bbox-retention", type=float, default=0.90,
+                        help="En mode detect, seuil mesuré de rétention d'aire pour clipper une boîte hors image.")
+    parser.add_argument("--duplicate-iou", type=float, default=0.50,
+                        help="En mode detect, seuil IoU standard pour fusionner des boîtes du même dommage entre copies identiques.")
     args = parser.parse_args()
+
+    if args.task == "detect":
+        if not args.apply:
+            print("MODE DRY-RUN : exécuter avec --apply pour préparer un dossier neuf sous data/processed.")
+            return 0
+        return prepare_detection_dataset(args, parser)
 
     image_root = args.image_root.resolve()
     output_dir = args.output_dir.resolve()

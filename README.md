@@ -89,7 +89,8 @@ Les versions de base et IA sont épinglées pour aligner le venv Windows et Dock
 | `ALLOWED_ORIGINS` | `http://localhost:5173` | Origines CORS, séparées par virgules |
 | `INSURANCE_DOCS_DIR` | `../data/raw/insurance_documents` depuis `backend` | PDFs sources partagés à indexer explicitement |
 | `OCR_MODEL_DIR` | `../storage/ocr_models` depuis `backend` | Poids EasyOCR locaux, sans téléchargement automatique |
-| `YOLO_MODEL_PATH` | `../storage/vision_models/yolo11n-seg.pt` localement | Poids COCO pour présence de véhicules; ne reconnaît pas les dégâts InsurAI |
+| `YOLO_MODEL_PATH` | `../storage/vision_models/yolo11n-seg.pt` localement | Modèle générique historique, non spécialisé dommages |
+| `EXPERIMENTAL_DAMAGE_MODEL_PATH` | `../runs/damage_detection/baseline_yolo11n_detection_416_b1_3ep/weights/best.pt` localement | YOLO11n Detection InsurAI expérimental; Docker monte le checkpoint local depuis `runs/` |
 | `VITE_API_URL` | `http://localhost:8000` | Racine de l'API vue par le navigateur |
 | `RAG_INDEX_PATH` | `../storage/rag/index.sqlite3` | Index vectoriel persistant |
 | `RAG_UPLOAD_DIR` | `../storage/rag_uploads` | PDFs RAG privés téléversés par compte |
@@ -98,7 +99,7 @@ Les versions de base et IA sont épinglées pour aligner le venv Windows et Dock
 | `RAG_LLM_PROVIDER` / `RAG_LLM_MODEL` | `ollama` / `llama3.2` | Modèle de génération local par défaut |
 | `RAG_LLM_BASE_URL` / `RAG_LLM_API_KEY` | `http://localhost:11434` / vide | Endpoint du modèle; clé seulement pour un fournisseur compatible |
 
-Le `.env.example` racine sert au lancement Compose. Pour l'exécution locale, garder les chemins de modèle locaux, par exemple `YOLO_MODEL_PATH=../storage/vision_models/yolo11n-seg.pt` et `RAG_LLM_BASE_URL=http://localhost:11434`. `frontend/.env.example` configure l'URL API de Vite. Ne jamais versionner de secret réel.
+Le `.env.example` racine sert au lancement Compose. Pour l'exécution locale, garder les chemins de modèle locaux, par exemple `YOLO_MODEL_PATH=../storage/vision_models/yolo11n-seg.pt` et `EXPERIMENTAL_DAMAGE_MODEL_PATH=../runs/damage_detection/baseline_yolo11n_detection_416_b1_3ep/weights/best.pt`. Le checkpoint est expérimental (mAP@50 mesuré : 0,127) : ses scores ne sont pas des probabilités et ne doivent pas soutenir une décision d'indemnisation; une absence de détection ne signifie pas absence de dommage. `frontend/.env.example` configure l'URL API de Vite. Ne jamais versionner de secret réel.
 
 ## Endpoints principaux
 

@@ -8,6 +8,11 @@ from app.core.config import settings
 
 VEHICLE_CLASSES = {"car", "truck", "bus", "motorcycle"}
 DAMAGE_CLASSES = {"be_den", "mat_bo_phan", "mop_lom", "rach", "thung", "tray_son", "vo_kinh"}
+EXPERIMENTAL_WARNING = (
+    "Modèle expérimental : ne pas utiliser pour une décision d'indemnisation ni comme évaluation fiable. "
+    "Le score est une confiance du modèle, pas une probabilité de dommage réel. "
+    "L'absence de détection ne signifie pas l'absence de dommage."
+)
 
 
 class ModelUnavailable(RuntimeError):
@@ -26,7 +31,66 @@ def detect_damages(image_path: Path) -> list[dict[str, Any]]:
 
 
 def analyze_image(image_path: Path) -> dict[str, Any]:
-    model_path = settings.yolo_model_path
+    return _analyze_with_model(image_path, settings.yolo_model_path)
+
+
+def analyze_experimental_damage_image(image_path: Path) -> dict[str, Any]:
+    """Run the InsurAI Detection checkpoint for the explicitly experimental UI flow."""
+    model_path = settings.experimental_damage_model_path
+    if model_path is None:
+        raise ModelUnavailable("EXPERIMENTAL_DAMAGE_MODEL_PATH n'est pas configuré.")
+    model_path = model_path.resolve()
+    if not model_path.is_file():
+        raise ModelUnavailable(f"Poids expérimentaux introuvables: {model_path}")
+    try:
+        model = _load_model(str(model_path))
+        if getattr(model, "task", None) != "detect":
+            raise ModelUnavailable("Le modèle expérimental doit être un YOLO Detection, pas un modèle de segmentation.")
+        result = model.predict(source=str(image_path), verbose=False)[0]
+    except ModelUnavailable:
+        raise
+    except ImportError as exc:
+        raise ModelUnavailable("Ultralytics n'est pas installé dans l'environnement") from exc
+    except Exception as exc:
+        raise ModelUnavailable(f"Inférence YOLO impossible: {type(exc).__name__}") from exc
+
+    names = result.names
+    model_classes = [str(names[key]) for key in sorted(names)] if isinstance(names, dict) else [str(value) for value in names]
+    if set(model_classes) != DAMAGE_CLASSES:
+        missing = sorted(DAMAGE_CLASSES - set(model_classes))
+        extra = sorted(set(model_classes) - DAMAGE_CLASSES)
+        raise ModelUnavailable(
+            "Le checkpoint ne correspond pas aux 7 classes InsurAI. "
+            f"Classes manquantes : {missing or 'aucune'}; classes inattendues : {extra or 'aucune'}."
+        )
+
+    detections: list[dict[str, Any]] = []
+    for box in result.boxes or []:
+        class_id = int(box.cls.item())
+        detections.append({
+            "class_id": class_id,
+            "class_name": str(names.get(class_id, class_id)) if isinstance(names, dict) else str(names[class_id]),
+            "damage_type": str(names.get(class_id, class_id)) if isinstance(names, dict) else str(names[class_id]),
+            "confidence": float(box.conf.item()),
+            "bbox_xyxy": [float(value) for value in box.xyxy[0].tolist()],
+        })
+    height, width = getattr(result, "orig_shape", (None, None))
+    return {
+        "model_name": model_path.name,
+        "model_task": "detect",
+        "model_classes": model_classes,
+        "vehicle_detection_available": False,
+        "damage_model_available": True,
+        "vehicle_detections": [],
+        "damage_detections": detections,
+        "detection_count": len(detections),
+        "image_size": {"width": width, "height": height} if width and height else None,
+        "warning": EXPERIMENTAL_WARNING,
+        "note": EXPERIMENTAL_WARNING,
+    }
+
+
+def _analyze_with_model(image_path: Path, model_path: Path | None) -> dict[str, Any]:
     if model_path is None:
         raise ModelUnavailable("YOLO_MODEL_PATH n'est pas configuré; aucun modèle local n'est sélectionné.")
     model_path = model_path.resolve()
@@ -67,6 +131,7 @@ def analyze_image(image_path: Path) -> dict[str, Any]:
             damages.append(item)
     return {
         "model_name": model_path.name,
+        "model_task": getattr(model, "task", "unknown"),
         "model_classes": model_classes,
         "vehicle_detection_available": bool(vehicle_map),
         "damage_model_available": bool(damage_map),

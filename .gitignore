@@ -14,6 +14,7 @@ Thumbs.db
 *.db
 *.sqlite3
 storage/uploads/
+runs/damage_detection/
 
 # AI model weights
 *.pth

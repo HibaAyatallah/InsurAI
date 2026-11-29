@@ -28,6 +28,7 @@ services:
       OCR_MODEL_DIR: /models/ocr
       EASYOCR_MODULE_PATH: /tmp/easyocr
       YOLO_MODEL_PATH: ${YOLO_MODEL_PATH:-/models/vision/yolo11n-seg.pt}
+      EXPERIMENTAL_DAMAGE_MODEL_PATH: ${EXPERIMENTAL_DAMAGE_MODEL_PATH:-/models/vision/insurai-baseline/best.pt}
       RAG_INDEX_PATH: /data/rag/index.sqlite3
       RAG_UPLOAD_DIR: /data/rag_uploads
       RAG_EMBEDDING_MODEL: ${RAG_EMBEDDING_MODEL:-intfloat/multilingual-e5-small}
@@ -44,6 +45,7 @@ services:
       - ./data/raw/insurance_documents:/data/insurance_documents:ro
       - ./storage/ocr_models:/models/ocr:ro
       - ./storage/vision_models:/models/vision:ro
+      - ./runs/damage_detection/baseline_yolo11n_detection_416_b1_3ep/weights:/models/vision/insurai-baseline:ro
       - ./storage/rag:/data/rag
       - ./storage/rag_uploads:/data/rag_uploads
       - ${HF_CACHE_DIR:-${USERPROFILE}/.cache/huggingface}:/root/.cache/huggingface:ro

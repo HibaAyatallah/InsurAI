@@ -230,7 +230,7 @@ def test_analytics_documents_and_model_unavailable_are_truthful(client: TestClie
     assert detection.status_code == 415
 
 
-def test_image_analysis_persists_vehicle_output_without_calling_it_a_damage(client: TestClient, monkeypatch):
+def test_experimental_damage_analysis_persists_boxes_and_warning(client: TestClient, monkeypatch):
     from io import BytesIO
     from PIL import Image
     from app.api.routes import documents as document_routes
@@ -243,18 +243,28 @@ def test_image_analysis_persists_vehicle_output_without_calling_it_a_damage(clie
                            data={"document_type": "photo"})
     assert uploaded.status_code == 201
     document_id = uploaded.json()["documents"][0]["id"]
-    monkeypatch.setattr(document_routes, "analyze_image", lambda _: {
-        "model_name": "yolo11n-seg.pt", "model_classes": ["car", "person"],
-        "vehicle_detection_available": True, "damage_model_available": False,
-        "vehicle_detections": [{"class_name": "car", "confidence": 0.91, "bbox_xyxy": [0, 0, 10, 10]}],
-        "damage_detections": [], "note": "COCO reconnaît un véhicule, pas un dommage.",
+    monkeypatch.setattr(document_routes, "analyze_experimental_damage_image", lambda _: {
+        "model_name": "best.pt", "model_task": "detect", "model_classes": [
+            "be_den", "mat_bo_phan", "mop_lom", "rach", "thung", "tray_son", "vo_kinh",
+        ],
+        "vehicle_detection_available": False, "damage_model_available": True,
+        "vehicle_detections": [], "detection_count": 1,
+        "image_size": {"width": 24, "height": 24},
+        "damage_detections": [{"class_id": 2, "class_name": "mop_lom", "damage_type": "mop_lom",
+                                "confidence": 0.61, "bbox_xyxy": [2, 3, 12, 15]}],
+        "warning": "Modèle expérimental; le score n'est pas une probabilité.",
+        "note": "Modèle expérimental; le score n'est pas une probabilité.",
     })
     result = client.post(f"/api/v1/documents/{document_id}/analyze-image")
     assert result.status_code == 201
-    assert result.json()["analysis_type"] == "vehicle_presence_only"
-    assert result.json()["results"]["vehicle_detections"][0]["class_name"] == "car"
-    assert result.json()["results"]["damage_detections"] == []
-    assert client.get(f"/api/v1/documents/{document_id}/image-analyses").json()[0]["id"] == result.json()["id"]
+    assert result.json()["analysis_type"] == "experimental_damage_detection"
+    assert result.json()["results"]["damage_detections"][0]["class_name"] == "mop_lom"
+    assert result.json()["results"]["damage_detections"][0]["bbox_xyxy"] == [2, 3, 12, 15]
+    assert result.json()["results"]["detection_count"] == 1
+    assert "expérimental" in result.json()["results"]["warning"]
+    persisted = client.get(f"/api/v1/documents/{document_id}/image-analyses")
+    assert persisted.status_code == 200 and persisted.json()[0]["id"] == result.json()["id"]
+    assert persisted.json()[0]["results"]["image_size"] == {"width": 24, "height": 24}
 
 
 def test_claim_agent_report_persists_real_retrieval_evidence(client: TestClient, tmp_path, monkeypatch):

@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.ocr.service import OCRUnavailable, extract_document
-from app.ai.vision.service import ModelUnavailable, analyze_image, detect_damages
+from app.ai.vision.service import ModelUnavailable, analyze_experimental_damage_image, detect_damages
 from app.core.config import settings
 from app.core.security import get_current_user
 from app.db.session import get_db
@@ -117,10 +117,10 @@ def analyze_uploaded_image(document_id: int, db: Session = Depends(get_db), user
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Fichier image stocké introuvable")
     try:
-        result = analyze_image(path)
+        result = analyze_experimental_damage_image(path)
     except ModelUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    analysis_type = "vehicle_and_damage" if result["damage_model_available"] else "vehicle_presence_only"
+    analysis_type = "experimental_damage_detection" if result["damage_model_available"] else "vehicle_presence_only"
     row = ImageAnalysis(claim_id=document.claim_id, document_id=document.id, analysis_type=analysis_type,
                         model_name=result["model_name"], results=result)
     db.add(row)

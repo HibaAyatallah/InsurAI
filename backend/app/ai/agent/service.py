@@ -11,6 +11,23 @@ from app.models import Claim, Document
 REQUIRED_DOCUMENT_TYPES = {"accident_report": "Constat / déclaration d'accident", "policy": "Contrat ou attestation d'assurance"}
 
 
+def _vision_excerpt(result: dict[str, Any], detections: list[dict[str, Any]]) -> str:
+    warning = result.get("warning") or result.get("note") or "Résultat expérimental du modèle visuel."
+    if not result.get("damage_model_available"):
+        return f"Analyse visuelle sans classes de dommages InsurAI. {warning}"
+    if not detections:
+        return f"0 détection du modèle expérimental. L'absence de détection ne signifie pas l'absence de dommage. {warning}"
+    labels = []
+    for item in detections:
+        name = item.get("damage_type") or item.get("class_name") or "classe inconnue"
+        confidence = float(item.get("confidence") or 0)
+        labels.append(f"{name} (confiance du modèle {confidence:.0%})")
+    return (
+        f"{len(detections)} détection(s) expérimentale(s) : {', '.join(labels)}. "
+        "Ce score n'est pas une probabilité de dommage réel. " + warning
+    )
+
+
 def analyze_claim(claim: Claim, documents: list[Document], image_analyses: list[Any] | None = None) -> dict[str, Any]:
     """Orchestrate transparent validation and retrieval rules, not an LLM."""
     doc_types = {document.document_type for document in documents}
@@ -33,11 +50,13 @@ def analyze_claim(claim: Claim, documents: list[Document], image_analyses: list[
     for analysis in image_analyses or []:
         result = analysis.results or {}
         image_document = next((item for item in documents if item.id == analysis.document_id), None)
+        detections = result.get("damage_detections", [])
         vision_evidence.append({"kind": "vision_model", "source": image_document.filename if image_document else f"Document {analysis.document_id}",
-                                "page": None, "excerpt": result.get("note", "Résultat du modèle visuel"),
+                                "page": None, "excerpt": _vision_excerpt(result, detections),
                                 "analysis_type": analysis.analysis_type, "model_name": analysis.model_name,
                                 "vehicle_detections": result.get("vehicle_detections", []),
-                                "damage_detections": result.get("damage_detections", []),
+                                "damage_detections": detections,
+                                "detection_count": result.get("detection_count", len(detections)),
                                 "damage_model_available": result.get("damage_model_available", False)})
     vehicle = claim.vehicles[0] if claim.vehicles else None
     retrieval_query = "garantie exclusions sinistre accident automobile " + " ".join(description_check["event_mentions"])
@@ -62,9 +81,11 @@ def analyze_claim(claim: Claim, documents: list[Document], image_analyses: list[
     if description_check["inconsistencies"]:
         next_steps.append("Vérifier avec le déclarant la chronologie et la date du sinistre.")
     if retrieval["results"]:
-        next_steps.append("Comparer manuellement les extraits cités aux conditions du contrat du client.")
+        next_steps.append("Comparer manuellement les extraits cités aux conditions du contrat du client. Un extrait ne prouve pas que la clause s'applique à ce dossier.")
     else:
         next_steps.append("Consulter le contrat du client avant toute conclusion de garantie.")
+    if any(item.get("damage_model_available") for item in vision_evidence):
+        next_steps.append("Revoir les détections expérimentales sur les images. Elles n'évaluent ni le coût de réparation, ni la responsabilité.")
     next_steps.append("Faire valider les dommages et la responsabilité par le gestionnaire; cette analyse ne prend aucune décision d'indemnisation.")
 
     summary_parts = [f"Dossier {claim.reference} — {claim.title}."]
@@ -80,9 +101,31 @@ def analyze_claim(claim: Claim, documents: list[Document], image_analyses: list[
     if extracted:
         summary_parts.append(f"Texte réellement extrait de {len(extracted)} pièce(s) jointes pris en compte pour les contrôles de cohérence.")
     if vision_evidence:
-        summary_parts.append(f"Résultats enregistrés de {len(vision_evidence)} analyse(s) d'image inclus; la présence d'un véhicule n'est pas interprétée comme un dommage.")
-    summary_parts.append(f"Pièces enregistrées : {len(documents)}. Documents manquants selon la liste minimale : {len(missing)}.")
-    summary_parts.append("Traitement transparent par règles; aucun modèle génératif, OCR ou détecteur de dommage n'a été exécuté par cet agent.")
+        experimental = [item for item in vision_evidence if item.get("damage_model_available")]
+        if experimental:
+            detection_count = sum(len(item.get("damage_detections") or []) for item in experimental)
+            summary_parts.append(
+                f"Observations expérimentales : {len(experimental)} analyse(s) du modèle baseline, "
+                f"{detection_count} détection(s) enregistrée(s). Ces scores sont des confiances du modèle, "
+                "pas une expertise ni une probabilité de dommage réel. L'absence de détection ne signifie pas l'absence de dommage."
+            )
+        else:
+            summary_parts.append(
+                f"Observations d'image : {len(vision_evidence)} résultat(s) enregistré(s). "
+                "La présence d'un véhicule n'est pas interprétée comme un dommage."
+            )
+    if retrieval["results"]:
+        summary_parts.append(f"Informations documentaires citées : {len(retrieval['results'])} extrait(s), à vérifier sur le contrat du dossier.")
+    elif retrieval["status"] in {"unavailable", "no_documents"}:
+        summary_parts.append("Informations documentaires citées : recherche indisponible.")
+    else:
+        summary_parts.append("Informations documentaires citées : aucun extrait retenu.")
+    summary_parts.append(f"Informations manquantes : {len(missing)} document(s) de la liste minimale.")
+    summary_parts.append(
+        "Limites : synthèse d'aide à la revue à partir des informations déjà enregistrées. "
+        "Aucune décision d'indemnisation, de responsabilité ou de rejet. "
+        "Cette synthèse ne relance pas l'OCR, le détecteur ni le modèle de génération."
+    )
     structured = {"mode": "rules_and_hybrid_retrieval",
                   "claim_fields": {"reference": claim.reference, "estimated_amount": claim.estimated_amount,
                                    "accident_date": claim.accident_date.isoformat() if claim.accident_date else None},
