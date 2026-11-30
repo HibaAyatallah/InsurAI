@@ -109,6 +109,25 @@ def test_real_e5_specific_guarantee_exclusions_prioritize_the_guarantee_section(
     assert result["results"][0]["exclusion_scope"] == "specific"
 
 
+@pytest.mark.parametrize(("query", "expected_page", "scope"), [
+    ("Quelles sont les principales exclusions générales du contrat AssurAuto Plus ?", 33, "general"),
+    ("Quelles exclusions spécifiques s'appliquent à la garantie Protection du Conducteur dans CG_AssurAuto_Plus ?", 15, "specific"),
+])
+def test_real_contract_passages_produce_cited_extractive_fallback_on_incomplete_generation(
+        real_e5_index, monkeypatch, query, expected_page, scope):
+    monkeypatch.setattr(service, "_generate", lambda *_: "Voici quelques éléments du contrat.")
+    result = service.generate_grounded_answer(query, top_k=5)
+    assert result["generation"] == "extractive_fallback", [
+        (item["page"], item["exclusion_scope"], repr(item["excerpt"][:360])) for item in result["results"]
+    ]
+    assert result["citation_validation"] == "exact_source_match"
+    assert result["citations"]
+    assert all(item["page"] == expected_page and item["exclusion_scope"] == scope for item in result["citations"]), result["citations"]
+    for citation in result["citations"]:
+        quoted = next(line for line in result["answer"].splitlines() if f"[{citation['citation']}]" in line)
+        assert " ".join(quoted.split()[1:-1]).strip("«»") in " ".join(citation["excerpt"].split())
+
+
 def test_real_e5_finds_complementary_guarantees_and_clause(real_e5_index):
     result = service.retrieve("Quelles garanties complémentaires sont prévues ?", top_k=5)
     listed = _find(result["results"], ASSURAUTO, 42, "Indemnité complémentaire")

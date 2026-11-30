@@ -174,6 +174,28 @@ def test_rag_answer_caps_supported_claims_and_does_not_return_a_long_list(isolat
     assert result["answer"].count("La franchise automobile") <= 4
 
 
+@pytest.mark.parametrize("generator_failure", ["incomplete", "unavailable"])
+def test_rag_uses_verbatim_extracts_when_generation_fails(isolated_index, monkeypatch, generator_failure):
+    source = (
+        "VI. LES EXCLUSIONS GENERALES\n"
+        "• Les dommages survenus au cours de compétitions sont exclus sauf stipulations contraires.\n"
+        "• Les dommages causés intentionnellement par l'assuré."
+    )
+    service.ingest_uploaded_pdf("conditions.pdf", make_pdf(source), owner_id=7)
+    if generator_failure == "unavailable":
+        def fail(*_):
+            raise service.RAGUnavailable("LLM unavailable")
+        monkeypatch.setattr(service, "_generate", fail)
+    else:
+        monkeypatch.setattr(service, "_generate", lambda *_: "Voici les exclusions générales du contrat.")
+    result = service.generate_grounded_answer("Quelles sont les exclusions générales ?", owner_id=7)
+    assert result["generation"] == "extractive_fallback"
+    assert result["citation_validation"] == "exact_source_match"
+    assert "Les dommages survenus au cours de compétitions sont exclus" in result["answer"]
+    assert result["citations"]
+    assert all(item["page"] == 1 and item["citation"] in result["answer"] for item in result["citations"])
+
+
 def test_opposite_negation_is_not_supported(isolated_index, monkeypatch):
     service.ingest_uploaded_pdf("conditions.pdf", make_pdf("Le vol est couvert par la garantie souscrite."), owner_id=7)
     monkeypatch.setattr(service, "_generate", lambda *_: "Le vol n'est pas couvert par la garantie [S1].")
@@ -288,6 +310,24 @@ def test_exclusion_page_scopes_separate_general_from_guarantee_specific_text():
     assert service._page_exclusion_scope("Exclusions Générales », et sans préjudice des dispositions de l'article 18") is None
 
 
+def test_exclusion_scope_is_carried_only_within_the_matching_contract_section():
+    rows = [
+        {"id": "s1", "document_id": "doc", "page": 15,
+         "text": "Exclusions\nOutre les exclusions prévues au paragraphe Exclusions Générales, sont également applicables les exclusions suivantes :"},
+        {"id": "s2", "document_id": "doc", "page": 15, "text": "• Les conséquences directes ou indirectes d'un état de santé défectueux ;"},
+        {"id": "s3", "document_id": "doc", "page": 15, "text": "Protection du Conducteur\nLa garantie est souscrite lorsqu'elle est mentionnée aux Conditions Particulières."},
+        {"id": "s4", "document_id": "doc", "page": 15, "text": "Les dommages corporels sont garantis."},
+    ]
+    assert service._chunk_exclusion_scopes(rows) == {"s1": "specific", "s2": "specific", "s3": None, "s4": None}
+
+
+def test_named_guarantee_queries_reject_passages_from_other_guarantees():
+    query = "Quelles exclusions spécifiques s'appliquent à la garantie Protection du Conducteur dans CG_AssurAuto_Plus ?"
+    assert service._requested_subject_terms(query) == {"protection", "conducteur"}
+    assert service._passage_matches_query_subject(query, "Protection du Conducteur · exclusions spécifiques du contrat")
+    assert not service._passage_matches_query_subject(query, "Garantie Vol · les vols commis par les membres de la famille sont exclus")
+
+
 def test_embedding_dimension_mismatch_is_reported_without_changing_index(isolated_index):
     service.ingest_uploaded_pdf("conditions.pdf", make_pdf("Conditions générales et garanties souscrites."), owner_id=7)
     before = service.list_documents(7)
@@ -377,4 +417,27 @@ def test_openai_compatible_provider_parses_generated_text(monkeypatch):
     assert result == "Réponse vérifiable [S1]."
     assert captured["url"] == "https://llm.example/v1/chat/completions"
     assert captured["payload"]["model"] == "small-model"
+    assert captured["payload"]["max_tokens"] == 384
+
+
+def test_ollama_generation_uses_plain_chat_and_a_bounded_output_budget(monkeypatch):
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def read(self): return b'{"message":{"content":"Grounded answer [S1]."}}'
+
+    captured = {}
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["payload"] = json.loads(request.data)
+        return Response()
+
+    monkeypatch.setattr(settings, "rag_llm_provider", "ollama")
+    monkeypatch.setattr(settings, "rag_llm_base_url", "http://localhost:11434")
+    monkeypatch.setattr(settings, "rag_llm_model", "llama3.2")
+    monkeypatch.setattr(service.urllib.request, "urlopen", fake_urlopen)
+    assert service._generate("system", "context") == "Grounded answer [S1]."
+    assert captured["url"] == "http://localhost:11434/api/chat"
+    assert captured["payload"]["stream"] is False
+    assert captured["payload"]["options"] == {"temperature": 0.1, "num_predict": 384}
 

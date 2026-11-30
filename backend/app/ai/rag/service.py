@@ -596,6 +596,24 @@ def _requested_exclusion_scope(query: str) -> str | None:
     return None
 
 
+def _requested_subject_terms(query: str) -> set[str]:
+    """Extract a named guarantee after 'garantie' when the question supplies one."""
+    folded = _folded_text(query)
+    match = re.search(r"\bgaranties?\s+(.+?)(?=\s+\b(?:dans|du contrat|du document|selon|pour)\b|[?;]|$)", folded)
+    if not match:
+        return set()
+    ignored = {"garantie", "garanties", "contrat", "conditions", "generales", "generale", "particulieres",
+               "assurance", "assurauto", "plus", "exclusion", "exclusions", "specifique", "specifiques",
+               "sont", "applicables", "appliquent", "quelle", "quelles", "prevues", "prevue", "couvre",
+               "et", "de", "du", "des", "la", "le", "les", "un", "une", "au", "aux"}
+    return set(_validation_tokens(match.group(1))) - ignored
+
+
+def _passage_matches_query_subject(query: str, passage: str) -> bool:
+    subject = _requested_subject_terms(query)
+    return not subject or subject <= set(_validation_tokens(passage))
+
+
 def _page_exclusion_scope(text: str) -> str | None:
     """Classify contract passages from their printed headings and wording."""
     folded = _folded_text(text)
@@ -605,6 +623,27 @@ def _page_exclusion_scope(text: str) -> str | None:
             or re.search(r"(?m)^\s*exclusions? specifiques\b", folded)):
         return "specific"
     return None
+
+
+def _chunk_exclusion_scopes(rows: list[sqlite3.Row]) -> dict[str, str | None]:
+    """Carry an exclusion heading only across its own section, not the whole page."""
+    scopes: dict[str, str | None] = {}
+    active: dict[tuple[str, int], str | None] = {}
+    for row in rows:
+        key = (row["document_id"], row["page"])
+        text = row["text"]
+        explicit = _page_exclusion_scope(text)
+        lines = [line.strip(" \t\r\n■•·-") for line in text.splitlines() if line.strip()]
+        section_header = any(
+            re.fullmatch(r"(?:protection|garantie|limites de garantie|conditions particuli[eè]res)(?:[\s\w'’\-]+)?", _folded_text(line))
+            for line in lines
+        )
+        if section_header and explicit is None:
+            active[key] = None
+        if explicit:
+            active[key] = explicit
+        scopes[row["id"]] = explicit or active.get(key)
+    return scopes
 
 
 def _is_table_of_contents(text: str) -> bool:
@@ -632,7 +671,10 @@ def _chunk_with_context(row: sqlite3.Row, rows_by_key: dict[tuple[str, int, int]
     if previous and len((set(_tokens(previous["text"])) & query_terms) - current_terms) >= 2:
         text = f"{previous['text'].rstrip()}\n\n{text.lstrip()}"
         current_terms.update(_tokens(previous["text"]))
-    if following and (heading or len((set(_tokens(following["text"])) & query_terms) - current_terms) >= 2):
+    last_bullet = max(text.rfind("•"), text.rfind("·"))
+    bullet_continues = last_bullet >= 0 and text.rstrip().endswith((",", ":"))
+    if following and (heading or bullet_continues or
+                      len((set(_tokens(following["text"])) & query_terms) - current_terms) >= 2):
         text = f"{text.rstrip()}\n\n{following['text'].lstrip()}"
     return text, heading
 
@@ -676,10 +718,7 @@ def retrieve(query: str, owner_id: int | None = None, top_k: int = 5) -> dict[st
             f"(requêtes={sorted(query_dimensions)}, index={sorted(stored_dimensions)}). "
             "Une migration non destructive des embeddings est nécessaire avant de changer de modèle."
         )
-    page_texts: dict[tuple[str, int], list[str]] = {}
-    for row in rows:
-        page_texts.setdefault((row["document_id"], row["page"]), []).append(row["text"])
-    page_scopes = {key: _page_exclusion_scope("\n".join(parts)) for key, parts in page_texts.items()}
+    chunk_scopes = _chunk_exclusion_scopes(rows)
     requested_exclusion_scope = _requested_exclusion_scope(query)
     query_terms = [Counter(_tokens(variant)) for variant in variants]
     query_tokens = [_tokens(variant) for variant in variants]
@@ -710,7 +749,7 @@ def retrieve(query: str, owner_id: int | None = None, top_k: int = 5) -> dict[st
         vector = json.loads(row["embedding"])
         cosines = [sum(a * b for a, b in zip(query_vector, vector, strict=True)) for query_vector in query_vectors]
         scored.append({"row": row, "bm25": max(lexical_scores, default=0.0), "cosine": max(cosines),
-                       "exclusion_scope": page_scopes.get((row["document_id"], row["page"]))})
+                       "exclusion_scope": chunk_scopes.get(row["id"])})
     # Raw BM25 and cosine live on different, corpus-dependent scales. Fuse their
     # independent ranks instead of presenting their weighted sum as confidence.
     lexical_order = sorted(scored, key=lambda item: (-item["bm25"], item["row"]["filename"], item["row"]["page"], item["row"]["ordinal"]))
@@ -769,6 +808,13 @@ def retrieve(query: str, owner_id: int | None = None, top_k: int = 5) -> dict[st
                         "passage_type": "section_context" if item["section"] else "contract_text",
                         "section": item["section"], "exclusion_scope": item["exclusion_scope"],
                         "excerpt": item["excerpt"]})
+    subject_terms = _requested_subject_terms(query)
+    if subject_terms:
+        subject_matched = [item for item in results if subject_terms <= set(_validation_tokens(item["excerpt"]))]
+        if subject_matched:
+            results = subject_matched
+            for index, item in enumerate(results, start=1):
+                item["citation"] = f"S{index}"
     return {"status": "retrieved" if results else "not_found",
             "method": "fusion des rangs BM25 + embeddings (RRF)" if vector_informative else "BM25 (signal vectoriel constant écarté)",
             "embedding_model": settings.rag_embedding_model, "embedding_dimension": len(query_vectors[0]),
@@ -804,7 +850,16 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
         "Si aucune clause ne répond à la question, réponds exactement : Je ne trouve pas la réponse dans les extraits fournis [S1]."
     )
     user_prompt = f"Question: {query}\n\nContexte documentaire vérifié:\n{context}"
-    answer = _generate(system_prompt, user_prompt)
+    try:
+        answer = _generate(system_prompt, user_prompt)
+    except RAGUnavailable:
+        fallback_result = _try_extractive_fallback(retrieval, query, owner_id)
+        if fallback_result:
+            fallback_retrieval, fallback = fallback_result
+            return {**fallback_retrieval, **fallback, "generation": "extractive_fallback",
+                    "citation_validation": "exact_source_match",
+                    "notice": "Génération locale indisponible. Les lignes ci-dessus sont des extraits exacts du contrat, pas une reformulation du modèle. Validation humaine requise."}
+        raise
     valid = {item["citation"] for item in citations}
     # Validate each factual statement against its own cited passage, allowing a
     # supported statement to survive when another statement is uncertain.
@@ -841,6 +896,8 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
             continue
         supported: list[tuple[float, dict[str, Any]]] = []
         for citation in citations:
+            if not _passage_matches_query_subject(query, citation["excerpt"]):
+                continue
             ok, coverage = _claim_is_supported(claim, citation["excerpt"])
             if ok:
                 supported.append((coverage, citation))
@@ -856,6 +913,12 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
         used_ids.add(best["citation"])
         repaired_claims.append(f"{claim.rstrip(' .!?;:')} [{best['citation']}].")
     if not repaired_claims:
+        fallback_result = _try_extractive_fallback(retrieval, query, owner_id)
+        if fallback_result:
+            fallback_retrieval, fallback = fallback_result
+            return {**fallback_retrieval, **fallback, "generation": "extractive_fallback",
+                    "citation_validation": "exact_source_match",
+                    "notice": "La réponse générée n'a pas été validée. Les lignes ci-dessus sont des extraits exacts du contrat, pas une réponse générée. Validation humaine requise."}
         unresolved = next((re.sub(r"\[S\d+\]", "", claim).strip(" .!?:;")
                            for claim in uncertain_claims if len(claim.split()) <= 22), None)
         answer = (f"Aucune affirmation confirmée. Éléments non confirmés : {unresolved}."
@@ -886,18 +949,80 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
                        "Vérification humaine requise; aucune décision de garantie.")}
 
 
+def _extractive_fallback(passages: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
+    """Return at most two complete clauses copied verbatim from relevant cited passages."""
+    requested_scope = _requested_exclusion_scope(query)
+    selected: list[tuple[dict[str, Any], str]] = []
+    seen: set[str] = set()
+    scope_passages = [passage for passage in passages
+                      if not requested_scope or passage.get("exclusion_scope") == requested_scope]
+    preferred_page = ((scope_passages[0].get("source"), scope_passages[0].get("page"))
+                      if requested_scope and scope_passages else None)
+    for passage in passages:
+        if requested_scope and passage.get("exclusion_scope") != requested_scope:
+            continue
+        if preferred_page and (passage.get("source"), passage.get("page")) != preferred_page:
+            continue
+        excerpt = passage.get("excerpt") or ""
+        source_normalized = " ".join(excerpt.split())
+        # Contract lists use a bullet before each item. Keeping only a complete
+        # bullet-delimited item avoids stitching fragments across PDF chunks.
+        parts = re.split(r"[•·](?=\s+[A-ZÀ-Þ])", excerpt)
+        for raw_clause in parts[1:]:
+            clause = " ".join(raw_clause.split()).strip(" \t\r\n•")
+            if not clause or len(clause.split()) > 75 or clause[-1] not in ".;:!?":
+                continue
+            normalized_clause = " ".join(clause.split())
+            if normalized_clause not in source_normalized or normalized_clause in seen:
+                continue
+            seen.add(normalized_clause)
+            selected.append((passage, normalized_clause))
+            if len(selected) >= 2:
+                break
+        if len(selected) >= 2:
+            break
+    if not selected:
+        return None
+    answer = "\n".join(f"- « {clause} » [{passage['citation']}]" for passage, clause in selected)
+    used_ids = {passage["citation"] for passage, _ in selected}
+    used_passages = [passage for passage in passages if passage["citation"] in used_ids]
+    return {"answer": answer, "citations": used_passages}
+
+
+def _try_extractive_fallback(retrieval: dict[str, Any], query: str,
+                             owner_id: int | None) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    passages = retrieval.get("results", [])
+    fallback = _extractive_fallback(passages, query)
+    if fallback:
+        return retrieval, fallback
+    scope = _requested_exclusion_scope(query)
+    if not scope:
+        return None
+    first_scoped = next((item for item in passages if item.get("exclusion_scope") == scope), None)
+    if not first_scoped:
+        return None
+    # A page filter brings adjacent indexed chunks into the evidence set when
+    # the first top-ranked excerpt ends in the middle of a bullet clause.
+    try:
+        expanded = retrieve(f"{query} page {first_scoped['page']}", owner_id=owner_id, top_k=8)
+    except RAGUnavailable:
+        return None
+    fallback = _extractive_fallback(expanded.get("results", []), query)
+    return (expanded, fallback) if fallback else None
+
+
 def _generate(system_prompt: str, user_prompt: str) -> str:
     provider = settings.rag_llm_provider.casefold()
     if provider == "ollama":
         endpoint = settings.rag_llm_base_url.rstrip("/") + "/api/chat"
         payload = {"model": settings.rag_llm_model, "stream": False, "messages": [
             {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            "options": {"temperature": 0.1}}
+            "options": {"temperature": 0.1, "num_predict": 384}}
         request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(),
                                           headers={"Content-Type": "application/json"}, method="POST")
     elif provider == "openai-compatible":
         endpoint = settings.rag_llm_base_url.rstrip("/") + "/chat/completions"
-        payload = {"model": settings.rag_llm_model, "temperature": 0.1, "messages": [
+        payload = {"model": settings.rag_llm_model, "temperature": 0.1, "max_tokens": 384, "messages": [
             {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]}
         headers = {"Content-Type": "application/json"}
         if settings.rag_llm_api_key:
