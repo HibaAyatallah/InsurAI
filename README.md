@@ -10,12 +10,26 @@ Plateforme d'assistance à la gestion de sinistres automobiles. Cette version fo
 - Analyse textuelle par règles transparentes (dates, mentions, montants, références); pas d'inférence de causalité ou de responsabilité.
 - RAG hybride BM25 + embeddings `multilingual-e5-small` avec index SQLite persistant, ingestion PDF/OCR, citations fichier/page et génération Ollama ou OpenAI-compatible. La validation est faite affirmation par affirmation, vérifie la provenance et le lien lexical avec la question, et isole les éléments non confirmés; elle reste heuristique et n'est pas une preuve logique.
 - Agent d'aide à la revue qui assemble les champs, les extraits OCR persistés, les règles NLP, les résultats visuels persistés et les extraits RAG. Rapport enregistré avec provenance et validation humaine requise.
-- Inférence YOLO réelle avec poids locaux et Ultralytics. Le checkpoint fourni est COCO : présence de véhicules uniquement, pas de classification des dommages InsurAI.
+- Inférence YOLO réelle avec poids locaux et Ultralytics. Le checkpoint COCO sert à la présence de véhicules; un checkpoint de détection de dommages InsurAI à sept classes existe aussi, mais reste expérimental et de faible performance (mAP@50 mesuré : 0,127).
 - Dashboard, pages dossiers, documents, rapports et paramètres alimentés par les réponses API.
 - Modèles SQLAlchemy : `User`, `Claim`, `Vehicle`, `Document`, `Damage`, `InsurancePolicy`, `AnalysisReport`, `ImageAnalysis`; migrations Alembic additives et idempotentes.
 - Datasets locaux et outils de revue Car Damage conservés. Aucune annotation source n'est modifiée. La conversion YOLO et l'entraînement restent bloqués par l'arbitrage non terminé des anomalies/duplicats déjà documentés.
 
 Voir [PROJECT_AUDIT.md](PROJECT_AUDIT.md) pour les constats de départ et [ARCHITECTURE.md](ARCHITECTURE.md) pour les composants et limites.
+
+## Technologies, modèles et jeux de données
+
+| Partie | Technologies / modèle | Rôle |
+|---|---|---|
+| Interface | React 18, TypeScript, Vite 6, Tailwind/CSS | Parcours de gestion et visualisation des preuves |
+| API et persistance | Python 3.12, FastAPI, SQLAlchemy, Alembic, SQLite | API authentifiée et base locale migrée |
+| OCR / PDF | PyMuPDF, EasyOCR local | Texte PDF et OCR des images/pages scannées |
+| Recherche documentaire | BM25, `intfloat/multilingual-e5-small`, SQLite | Recherche hybride avec fichier, page et extrait |
+| Génération RAG | Ollama `llama3.2` (ou endpoint OpenAI-compatible configuré) | Reformulation des passages retrouvés, puis vérification lexicale conservatrice |
+| Vision | Ultralytics YOLO11n-seg COCO et baseline YOLO11n Detection à sept classes | Véhicules pour COCO; détections de dommages expérimentales pour le baseline |
+| NLP / agent | Regex explicites et orchestration Python déterministe | Champs, incohérences, preuves et recommandations; pas de décision autonome |
+
+Les données locales comprennent `car_damage` (13 945 images, 36 081 polygones, sept classes), `fraud_oracle.csv` (15 420 lignes × 33 colonnes), deux PDF de déclarations/rapports d'accident et trois PDF contractuels. Les jeux tabulaires ne sont pas branchés à un modèle de fraude dans l'application. Les annotations images comportent des doublons et des coordonnées à examiner; les photos peuvent inclure des identifiants/filigranes. Les données sources, modèles et résultats d'exécution ne sont pas destinés à être publiés. Voir [data/DATASET_ANALYSIS_REPORT.md](data/DATASET_ANALYSIS_REPORT.md), [COMPUTER_VISION_GUIDE.md](COMPUTER_VISION_GUIDE.md) et [RAG_GUIDE.md](RAG_GUIDE.md).
 
 ## Arborescence principale
 
@@ -129,8 +143,8 @@ Tous les endpoints métier sont sous `/api/v1`; sauf santé et inscription/conne
 
 ## IA : état et limites
 
-- **Computer Vision** : YOLO11n-seg COCO a été chargé et exécuté en smoke test sur une image temporaire, et expose 80 classes COCO sans aucune classe de dommage InsurAI. Aucune photo d'origine n'était présente dans `data/raw/car_damage/image/` pendant ce contrôle; l'inférence sur une photo réelle n'est donc pas validée. L'endpoint de dégâts refuse tout modèle sans classe InsurAI. Les annotations décrites dans les rapports restent à arbitrer avant entraînement. Voir [COMPUTER_VISION_GUIDE.md](COMPUTER_VISION_GUIDE.md).
-- **OCR** : PyMuPDF extrait les PDF texte et EasyOCR local est installé avec ses poids; un smoke test réel sur une image temporaire a lu « SINISTRE ASSURANCE / 10 JOUF » au lieu de « JOURS », donc l'OCR fonctionne mais peut faire des erreurs. Aucun poids n'est téléchargé. Les pages OCR indisponibles sont signalées sans inventer de texte.
+- **Computer Vision** : `YOLO_MODEL_PATH` pointe vers YOLO11n-seg COCO pour les classes de véhicules uniquement. `EXPERIMENTAL_DAMAGE_MODEL_PATH` pointe vers un baseline YOLO11n Detection avec les classes `be_den`, `mat_bo_phan`, `mop_lom`, `rach`, `thung`, `tray_son`, `vo_kinh`. Une inférence réelle sur une photo du dataset a retourné des boîtes et scores; le mAP@50 documenté est 0,127. Les scores ne sont pas des probabilités et une absence de détection ne prouve pas l'absence de dommage. Voir [COMPUTER_VISION_GUIDE.md](COMPUTER_VISION_GUIDE.md).
+- **OCR** : PyMuPDF a extrait 58 pages/58 221 caractères d'un PDF local; EasyOCR a détecté trois régions sur une photo du dataset. Les erreurs de lecture restent possibles; aucun poids n'est téléchargé automatiquement.
 - **NLP** : règles explicites pour extraire dates, montants avec devise, références et mentions simples depuis les déclarations et textes OCR persistés; aucune causalité ni responsabilité n'est inférée.
 - **RAG** : embeddings `intfloat/multilingual-e5-small` du cache local, recherche hybride cosinus/BM25 et index SQLite persistant avec page/provenance. La génération réelle Ollama `llama3.2:latest` a été testée; le validateur sélectionne les affirmations pertinentes étayées et signale séparément les autres. Le contrôle lexical n'est pas une preuve logique. Voir [RAG_GUIDE.md](RAG_GUIDE.md).
 - **Agent** : orchestration déterministe des composants disponibles; identifie des pièces minimales manquantes et propose des vérifications. Pas de LangGraph ni d'autonomie d'indemnisation dans cette version.
@@ -145,7 +159,7 @@ cd ..\frontend
 npm run build
 ```
 
-Dernière vérification : `pytest tests -q` : 58 réussis, 1 avertissement non bloquant; `npm run build` réussi; smoke test HTTP santé/CORS réussi sur une base temporaire. L'intégration E5 et les essais Llama utilisent une copie temporaire de l'index. Une génération réelle Ollama répond à la question de référence page 11 avec citation exacte. Un second essai réel a détecté une clause vraie mais hors sujet; le garde-fou la marque désormais non confirmée et demande une recherche complémentaire. OCR EasyOCR réel a lu une image temporaire avec une erreur sur un mot. YOLO a tourné sur une image temporaire vierge seulement pour vérifier chargement et classes; aucune photo de dataset réelle n'est disponible. Aucun entraînement n'a eu lieu.
+Vérification finale de livraison : `backend/.venv/Scripts/python.exe -m pytest -q` : **62 réussis**, 1 avertissement de dépréciation; `frontend/npm run build` réussi (TypeScript + Vite, 1 577 modules). Le smoke test réel d'intégration SQLite a appliqué les migrations, créé un compte de démonstration, extrait un PDF, exécuté YOLO sur une photo locale, généré un rapport puis relu ses preuves persistées. La génération Ollama réelle a répondu à la question de référence page 11 avec citation exacte. Les essais utilisent une copie temporaire de l'index RAG; les sources PDF/photos n'ont pas été modifiées. Aucune inférence ne prend de décision d'indemnisation.
 
 ## Données et confidentialité
 
@@ -155,16 +169,10 @@ Les jeux originaux restent sous `data/raw/` et sont ignorés par Git. Le rapport
 
 - Docker Desktop était indisponible dans l'environnement de réalisation : Compose est préparé mais `docker compose up` n'a pas pu être validé ici.
 - Aucun serveur PostgreSQL externe n'était actif; la suite emploie SQLite temporaire.
-- Pas d'E2E navigateur automatisé. La compilation TypeScript/Vite et les endpoints via FastAPI TestClient sont vérifiés.
+- Pas de suite E2E navigateur automatisée; répéter le parcours manuel avec [DEMO_GUIDE.md](DEMO_GUIDE.md). La compilation, les endpoints et le workflow IA complet via FastAPI TestClient sont vérifiés.
 - L'interface représente les statuts et donne accès aux opérations supportées par l'API; aucun dashboard Power BI ou modèle IA non disponible n'est simulé.
 - Le dataset Car Damage a encore des anomalies et groupes de doublons à arbitrer selon `data/processed/car_damage_review/`. La conversion et l'entraînement attendent la validation finale déjà convenue.
 
-## Scénario de démonstration (5 à 7 minutes)
+## Démonstration locale
 
-1. Se connecter avec un compte de démonstration préparé par l'équipe (ne pas exposer un compte personnel devant le jury).
-2. Ouvrir **Sinistres**, créer un dossier avec les informations de démonstration clairement identifiées comme telles, puis le consulter.
-3. Ajouter un PDF de constat fourni pour la soutenance; lancer **Extraire** et montrer le texte/source conservés. Ne pas présenter les champs extraits comme confirmés.
-4. Ouvrir **Assistant**, indexer les contrats locaux si nécessaire, demander : « Selon la page 11 du document CG_AssurAuto_Plus, où sont mentionnées les garanties souscrites ? »
-5. Montrer la réponse Llama avec `CG_AssurAuto_Plus...pdf`, page 11 et l'extrait exact. Signaler toute ligne « À vérifier » et vérifier la clause dans le PDF.
-6. Dans **Documents et images**, si une vraie photo d'essai approuvée est disponible, lancer **Analyser l'image** et montrer les détections de véhicule séparément des dommages; le modèle COCO actuel ne reconnaît pas les sept classes de dégâts.
-7. Générer le rapport d'aide à la revue et conclure que la décision reste humaine.
+Un compte et un dossier fictifs sont préparés dans la base SQLite locale. Les identifiants sont fournis séparément à l'équipe; ils ne sont pas enregistrés dans ce README. Le PDF et les copies de photos sont placés sous `storage/demo/`, ignoré par Git. Voir [DEMO_GUIDE.md](DEMO_GUIDE.md) pour le parcours détaillé, la question RAG de référence et les avertissements à présenter au jury.

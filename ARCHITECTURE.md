@@ -10,8 +10,9 @@ React/TypeScript ──HTTP + bearer token──> FastAPI
                                              ├── règles NLP transparentes
                                              ├── BM25 + multilingual-e5-small ──> index SQLite
                                              │                                   └── Ollama/API compatible
-                                             ├── YOLO COCO ──> présence de véhicule uniquement
-                                             └── orchestration déterministe ──> AnalysisReport
+                                             ├── YOLO COCO ──> présence de véhicule
+                                             ├── YOLO dommages expérimental ──> boîtes + scores/classes
+                                             └── orchestration déterministe ──> AnalysisReport structuré
 ```
 
 ## Backend
@@ -28,19 +29,19 @@ Les claims et documents sont toujours filtrés par l'utilisateur authentifié. L
 
 ## Frontend
 
-`frontend/src/App.tsx` gère l'état d'authentification et les pages Dashboard, Sinistres, Documents, Analyses, Assistant RAG (ingestion, questions et citations) et Paramètres. La page Documents présente les sorties réelles de présence de véhicule et de dommage spécialisé séparément.
+`frontend/src/App.tsx` gère l'état d'authentification et les pages Dashboard, Sinistres, Documents, Analyses, Assistant RAG (ingestion, questions et citations) et Paramètres. La page Documents affiche les boîtes, classes et confiances du détecteur expérimental; la page Analyses affiche aussi les champs NLP, anomalies, recommandations et preuves persistés.
 
 ## Données et migrations
 
-SQLite permet le démarrage local sans service. PostgreSQL est la cible Docker. Les migrations Alembic additives conservent les données existantes et ajoutent la persistance d'analyses d'images. Les fichiers bruts, uploads et index RAG sont exclus de Git. Les vecteurs/chunks sont enregistrés dans `storage/rag/index.sqlite3`. Les `Damage` ne contiennent que des classes de dommage reconnues; les détections COCO de véhicule sont conservées dans `ImageAnalysis`.
+SQLite permet le démarrage local sans service. PostgreSQL est la cible Docker. Les migrations Alembic additives conservent les données existantes; la révision `20261130_0003` ajoute la persistance des analyses structurées aux rapports. Les fichiers bruts, uploads, fichiers de démonstration et index RAG sont exclus de Git. Les vecteurs/chunks sont enregistrés dans `storage/rag/index.sqlite3`. Les `Damage` ne contiennent que des classes de dommage reconnues; les détections et leurs coordonnées sont conservées dans `ImageAnalysis`, puis citées comme observations expérimentales dans le rapport.
 
 ## Extension des modèles
 
-- Vision: un smoke test a chargé et exécuté le checkpoint local COCO sur une image temporaire vierge; le dossier local des photos dataset est actuellement vide (`.gitkeep` seul). Le checkpoint expose les classes génériques de véhicule mais aucune classe de dommage InsurAI. Une photo réelle et un checkpoint spécialisé avec table de classes validée sont requis pour valider la détection de dégâts.
+- Vision: `YOLO_MODEL_PATH` sélectionne les poids COCO génériques pour la présence de véhicules. `EXPERIMENTAL_DAMAGE_MODEL_PATH` sélectionne le baseline local YOLO11n Detection à sept classes; une inférence réelle sur une image du dataset a produit boîtes/classes/scores. Son mAP@50 documenté est 0,127 : résultat expérimental uniquement, jamais une preuve d'absence de dommage ni une base d'indemnisation.
 - OCR image/PDF scanné: EasyOCR et les poids locaux sont présents dans l'environnement de développement; un smoke test OCR temporaire a extrait du texte avec une erreur sur un mot. Le mode OCR n'effectue aucun téléchargement et les résultats doivent être revus.
 - RAG: `intfloat/multilingual-e5-small` (cache local, sans téléchargement applicatif) alimente un index vectoriel SQLite persistant combiné à BM25. Ollama `llama3.2` ou un endpoint OpenAI-compatible génère des réponses sur le contexte récupéré; chaque affirmation est contrôlée pour sa pertinence, sa provenance, ses nombres et sa négation. Les affirmations non étayées sont isolées. Cette validation lexicale n'est pas une preuve logique et les réponses exigent une revue humaine. Recherche et génération réelle ont été exercées sur la question de référence page 11.
 - Agent LLM/graph: introduire seulement après détermination des modèles, coûts, secrets, garde-fous et tests. L'agent actuel reste une orchestration déterministe et traçable.
-- Déploiement réel: ajouter stockage objet chiffré, antivirus, quotas, rétention, sauvegarde, audit de sécurité, gestion révocable des sessions et migrations PostgreSQL testées.
+- Déploiement réel: prévoir stockage objet chiffré, antivirus, quotas, rétention, sauvegarde, audit de sécurité, gestion révocable des sessions et migrations PostgreSQL testées.
 
 ## Datasets car_damage
 

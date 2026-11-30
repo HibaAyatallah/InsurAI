@@ -2,22 +2,23 @@
 
 ## Modèle réellement configuré
 
-`storage/vision_models/yolo11n-seg.pt` (6,18 Mo) est chargé localement avec Ultralytics. Le smoke test réel de l'audit a chargé ses 80 classes COCO et exécuté `predict` sur une image vierge temporaire. Il vérifie le chargement et l'inférence seulement, pas la qualité de détection sur un véhicule. Le dataset Car Damage est disponible localement; ses sept classes ne sont pas dans le checkpoint COCO.
+Deux checkpoints locaux ont des rôles différents :
 
-L'application sépare donc deux capacités :
+- `YOLO_MODEL_PATH=../storage/vision_models/yolo11n-seg.pt` : YOLO11n-seg COCO, 80 classes; il peut signaler une présence de véhicule (`car`, `motorcycle`, `bus`, `truck`) mais ne reconnaît pas les dommages InsurAI.
+- `EXPERIMENTAL_DAMAGE_MODEL_PATH=../runs/damage_detection/baseline_yolo11n_detection_416_b1_3ep/weights/best.pt` : baseline YOLO11n Detection à sept classes de dommages InsurAI. Une inférence réelle sur une photo existante du dataset a retourné trois boîtes/classes/scores. Le mAP@50 documenté est **0,127**, insuffisant pour un usage métier ou une décision d'indemnisation.
 
-- **Présence de véhicule** : disponible avec le checkpoint COCO local; seules les classes `car`, `motorcycle`, `bus`, `truck` sont remontées.
-- **Classification de dommages** : indisponible tant qu'un checkpoint finement entraîné avec les classes InsurAI n'est pas configuré. La route historique `/documents/{id}/detect-damages` renvoie une erreur explicite au lieu d'enregistrer `car` comme un dommage.
+`POST /documents/{id}/analyze-image` utilise le checkpoint expérimental, persiste les détections, et la page **Documents** superpose les bounding boxes à l'image avec classes et confiances. `POST /documents/{id}/detect-damages` conserve la validation des classes et renvoie `503` si `YOLO_MODEL_PATH` ne fournit pas des classes InsurAI; les classes COCO ne sont jamais enregistrées comme dégâts.
 
-Depuis l'interface, téléverser une photo réelle dans un sinistre, ouvrir **Documents et images** puis lancer **Analyser l'image**. Les résultats de l'API sont persistés dans la table `image_analyses`; ils distinguent `vehicle_presence_only` et `vehicle_and_damage`. Le flux API et la persistance sont couverts par les tests backend; l'essai sur photo réelle depuis l'interface n'a pas été exécuté ici. Aucun résultat COCO n'augmente le compteur de dégâts.
+Dans l'interface, ajouter la photo au dossier, ouvrir **Documents et images** puis lancer **Analyser l'image**. Les sorties sont enregistrées dans `image_analyses` et reprises comme observations expérimentales dans le rapport. Une absence de détection ne signifie pas une absence de dommage.
 
 Configuration locale par défaut :
 
 ```text
 YOLO_MODEL_PATH=../storage/vision_models/yolo11n-seg.pt
+EXPERIMENTAL_DAMAGE_MODEL_PATH=../runs/damage_detection/baseline_yolo11n_detection_416_b1_3ep/weights/best.pt
 ```
 
-Dans Docker Compose le chemin est monté en lecture seule sous `/models/vision/yolo11n-seg.pt`. Pour utiliser un modèle spécialisé, définir `YOLO_MODEL_PATH` vers les poids compatibles et vérifier les noms de classe avant l'inférence.
+Dans Docker Compose, les poids sont montés en lecture seule. Le modèle expérimental expose les classes source `be_den`, `mat_bo_phan`, `mop_lom`, `rach`, `thung`, `tray_son`, `vo_kinh`. Les scores sont des confiances du réseau, pas des probabilités de dommage réel.
 
 ## Dataset de détection préparé
 

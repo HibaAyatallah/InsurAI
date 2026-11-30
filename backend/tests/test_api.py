@@ -282,6 +282,10 @@ def test_claim_agent_report_persists_real_retrieval_evidence(client: TestClient,
     assert result["analysis"]["missing_documents"]
     reports = client.get(f"/api/v1/claims/{claim['id']}/reports")
     assert reports.status_code == 200 and len(reports.json()) == 1
+    persisted = reports.json()[0]["analysis"]
+    assert persisted["decision"] == "human_review_required"
+    assert persisted["description_analysis"]["event_mentions"] == ["collision"]
+    assert persisted["findings"]
 
 
 def test_models_and_postgresql_configuration(client: TestClient):

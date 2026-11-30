@@ -138,5 +138,6 @@ def analyze_claim(claim: Claim, documents: list[Document], image_analyses: list[
     summary = " ".join(summary_parts)
     recommendation_text = "\n".join(f"- {step}" for step in next_steps)
     return {"summary": summary, "recommendations": recommendation_text, "structured": structured,
-            "evidence": [*retrieval["results"], *extracted_evidence, *vision_evidence],
+            "evidence": [*({"kind": "contract_retrieval", **item} for item in retrieval["results"]),
+                         *extracted_evidence, *vision_evidence],
             "stored_findings": json.dumps(findings, ensure_ascii=False)}

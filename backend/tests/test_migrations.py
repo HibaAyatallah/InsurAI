@@ -18,4 +18,5 @@ def test_migration_is_idempotent_and_creates_reviewable_schema(tmp_path, monkeyp
     assert {"extraction_status"} <= {c["name"] for c in inspector.get_columns("documents")}
     assert {"coordinates"} <= {c["name"] for c in inspector.get_columns("damages")}
     assert {"evidence"} <= {c["name"] for c in inspector.get_columns("analysis_reports")}
+    assert {"analysis"} <= {c["name"] for c in inspector.get_columns("analysis_reports")}
     engine.dispose()

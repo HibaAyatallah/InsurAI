@@ -82,6 +82,12 @@ Les erreurs de signature, fichiers trop gros, PDF illisibles et PDF sans texte/O
 
 Présenter systématiquement la réponse avec les extraits cités et rappeler que l'application assiste l'analyse : elle ne confirme pas une garantie et ne décide pas d'indemniser.
 
+## Vérification réelle de livraison
+
+Avec l'index local existant, la question de référence sur les garanties souscrites à la page 11 du document CG_AssurAuto Plus a été envoyée au modèle Ollama `llama3.2`. La réponse a cité `CG_AssurAuto_Plus_-_Version_11_2025_hCsirdU.pdf`, page 11; le validateur a signalé `lexical_overlap_repaired`. Le test E5 utilise une copie temporaire de l'index. Une question sans passage pertinent n'appelle pas le modèle de génération; les réponses non citées, hors sujet, contradictoires ou contenant un nombre non sourcé sont rejetées ou isolées en « À vérifier ».
+
+Le rapport de sinistre utilise la recherche RAG et enregistre les extraits comme preuves de contrat. Sa réponse générée dans l'Assistant reste distincte du rapport déterministe; ni l'une ni l'autre ne confirme la couverture du dossier.
+
 ## Limites à expliquer
 
 - La génération exige qu'Ollama soit lancé (ou qu'un fournisseur compatible soit configuré). La présence de son exécutable et des modèles n'implique pas que son serveur soit démarré.

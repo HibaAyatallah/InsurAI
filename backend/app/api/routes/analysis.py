@@ -52,13 +52,13 @@ def run_claim_analysis(claim_id: int, db: Session = Depends(get_db), user: User 
     result = analyze_claim(claim, claim.documents, claim.image_analyses)
     report = AnalysisReport(claim_id=claim.id, summary=result["summary"],
                             recommendations=result["recommendations"], confidence=None,
-                            evidence=result["evidence"])
+                            evidence=result["evidence"], analysis=result["structured"])
     db.add(report)
     db.commit()
     db.refresh(report)
     return {"id": report.id, "claim_id": report.claim_id, "summary": report.summary,
             "recommendations": report.recommendations, "confidence": None,
-            "analysis": result["structured"], "created_at": report.created_at}
+            "analysis": report.analysis, "evidence": report.evidence, "created_at": report.created_at}
 
 
 @analysis_router.get("/claims/{claim_id}/reports", response_model=list[AnalysisReportRead])

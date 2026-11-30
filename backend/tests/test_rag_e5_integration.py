@@ -32,7 +32,7 @@ def real_e5_index(tmp_path_factory):
         except service.RAGUnavailable as exc:
             pytest.skip(f"E5 non disponible dans le cache local; aucun téléchargement tenté: {exc}")
         assert settings.rag_embedding_model == "intfloat/multilingual-e5-small"
-        assert model.get_sentence_embedding_dimension() == 384
+        assert model.get_embedding_dimension() == 384
         health = service.index_health()
         assert health["documents"] == 3
         assert health["chunks"] == 1227

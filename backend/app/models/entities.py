@@ -109,6 +109,7 @@ class AnalysisReport(Base):
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     recommendations: Mapped[str | None] = mapped_column(Text)
     evidence: Mapped[list[dict] | None] = mapped_column(JSON)
+    analysis: Mapped[dict | None] = mapped_column(JSON)
     confidence: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     claim: Mapped[Claim] = relationship(back_populates="reports")

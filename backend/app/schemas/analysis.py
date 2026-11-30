@@ -21,6 +21,7 @@ class AnalysisReportRead(BaseModel):
     recommendations: str | None
     confidence: float | None
     evidence: list[dict[str, Any]] | None
+    analysis: dict[str, Any] | None
     created_at: datetime
 
 
