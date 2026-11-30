@@ -153,6 +153,7 @@ export default function App() {
     if (!token || page !== 'Documents') return
     let cancelled = false
     const pending = documents.filter(d => d.content_type.startsWith('image/') && visionResults[d.id] && !imagePreviews[d.id])
+    if (!pending.length) return
     void Promise.all(pending.map(async d => {
       const response = await fetch(`${API}/documents/${d.id}/download`, { headers: { Authorization: `Bearer ${token}` } })
       if (!response.ok) throw new Error('Aperçu de l’image indisponible')
@@ -161,7 +162,7 @@ export default function App() {
       previewUrls.current.add(url)
       return [d.id, url] as const
     })).then(rows => {
-      if (cancelled) return
+      if (cancelled || !rows.length) return
       setImagePreviews(current => {
         const next = { ...current }
         rows.forEach(row => { if (row) next[row[0]] = row[1] })
