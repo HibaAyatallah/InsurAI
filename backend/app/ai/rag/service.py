@@ -551,11 +551,15 @@ def _query_variants(query: str) -> list[str]:
     folded = unicodedata.normalize("NFKD", query.casefold())
     folded = "".join(char for char in folded if not unicodedata.combining(char))
     variants = [query]
+    exclusion_scope = _requested_exclusion_scope(query)
     if (tokens & {"exclusion", "exclu", "exclue", "exclus"} or
             any(term.startswith("couvert") for term in tokens) or
             ("risque" in tokens and "garantie" in tokens)):
-        variants.extend(("exclusions générales", "cas non couverts", "risques exclus",
-                         "situations non garanties", "section VI les exclusions générales"))
+        if exclusion_scope == "specific":
+            variants.extend(("exclusions spécifiques à la garantie", "exclusions prévues pour cette garantie"))
+        else:
+            variants.extend(("exclusions générales", "cas non couverts", "risques exclus",
+                             "situations non garanties", "section VI les exclusions générales"))
     if "complementaire" in tokens or "complementaires" in tokens:
         variants.extend(("garanties complémentaires proposées", "indemnité complémentaire perte financière",
                          "perte d'exploitation rachat de vétusté rachat de franchise marchandises transportées"))
@@ -576,6 +580,31 @@ def _query_variants(query: str) -> list[str]:
             seen.add(signature)
             unique.append(variant)
     return unique
+
+
+def _folded_text(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(char for char in folded if not unicodedata.combining(char))
+
+
+def _requested_exclusion_scope(query: str) -> str | None:
+    folded = _folded_text(query)
+    if re.search(r"\b(?:exclusion\w*\s+generale\w*|generale\w*\s+exclusion\w*|pour l'ensemble des garanties|toutes les garanties)\b", folded):
+        return "general"
+    if re.search(r"\b(?:exclusion\w*\s+(?:specifique\w*|particuliere\w*)|(?:specifique\w*|particuliere\w*)\s+exclusion\w*|exclusion\w*.{0,40}\bgarantie\b)", folded):
+        return "specific"
+    return None
+
+
+def _page_exclusion_scope(text: str) -> str | None:
+    """Classify contract passages from their printed headings and wording."""
+    folded = _folded_text(text)
+    if re.search(r"(?m)^\s*(?:[ivxlc]+\s*\.?\s*)?(?:les\s+)?exclusions\s+generales\s*[:.\-–—]?\s*$", folded):
+        return "general"
+    if (re.search(r"\boutre les exclusions prevues au paragraphe[\s\S]{0,300}exclusions suivantes\b", folded)
+            or re.search(r"(?m)^\s*exclusions? specifiques\b", folded)):
+        return "specific"
+    return None
 
 
 def _is_table_of_contents(text: str) -> bool:
@@ -647,6 +676,11 @@ def retrieve(query: str, owner_id: int | None = None, top_k: int = 5) -> dict[st
             f"(requêtes={sorted(query_dimensions)}, index={sorted(stored_dimensions)}). "
             "Une migration non destructive des embeddings est nécessaire avant de changer de modèle."
         )
+    page_texts: dict[tuple[str, int], list[str]] = {}
+    for row in rows:
+        page_texts.setdefault((row["document_id"], row["page"]), []).append(row["text"])
+    page_scopes = {key: _page_exclusion_scope("\n".join(parts)) for key, parts in page_texts.items()}
+    requested_exclusion_scope = _requested_exclusion_scope(query)
     query_terms = [Counter(_tokens(variant)) for variant in variants]
     query_tokens = [_tokens(variant) for variant in variants]
     row_tokens = {row["id"]: [_canonical_token(token) for token in json.loads(row["tokens"])] for row in rows}
@@ -675,7 +709,8 @@ def retrieve(query: str, owner_id: int | None = None, top_k: int = 5) -> dict[st
             lexical_scores.append(bm25)
         vector = json.loads(row["embedding"])
         cosines = [sum(a * b for a, b in zip(query_vector, vector, strict=True)) for query_vector in query_vectors]
-        scored.append({"row": row, "bm25": max(lexical_scores, default=0.0), "cosine": max(cosines)})
+        scored.append({"row": row, "bm25": max(lexical_scores, default=0.0), "cosine": max(cosines),
+                       "exclusion_scope": page_scopes.get((row["document_id"], row["page"]))})
     # Raw BM25 and cosine live on different, corpus-dependent scales. Fuse their
     # independent ranks instead of presenting their weighted sum as confidence.
     lexical_order = sorted(scored, key=lambda item: (-item["bm25"], item["row"]["filename"], item["row"]["page"], item["row"]["ordinal"]))
@@ -695,7 +730,13 @@ def retrieve(query: str, owner_id: int | None = None, top_k: int = 5) -> dict[st
     content_candidates = [item for item in candidates if not _is_table_of_contents(item["row"]["text"])]
     if content_candidates and not toc_requested:
         candidates = content_candidates
-    candidates.sort(key=lambda item: (-item["rrf"], item["row"]["filename"], item["row"]["page"], item["row"]["ordinal"]))
+    def scope_priority(item: dict[str, Any]) -> int:
+        if requested_exclusion_scope is None or item["exclusion_scope"] is None:
+            return 1
+        return 0 if item["exclusion_scope"] == requested_exclusion_scope else 2
+
+    candidates.sort(key=lambda item: (scope_priority(item), -item["rrf"], item["row"]["filename"],
+                                      item["row"]["page"], item["row"]["ordinal"]))
     selected = []
     seen_text: set[str] = set()
     rows_by_key = {(row["document_id"], row["page"], row["ordinal"]): row for row in rows}
@@ -726,7 +767,8 @@ def retrieve(query: str, owner_id: int | None = None, top_k: int = 5) -> dict[st
                         "extraction_method": row["extraction_method"], "score": round(item["rrf"], 6),
                         "lexical_rank": item["lexical_rank"], "vector_rank": item["vector_rank"],
                         "passage_type": "section_context" if item["section"] else "contract_text",
-                        "section": item["section"], "excerpt": item["excerpt"]})
+                        "section": item["section"], "exclusion_scope": item["exclusion_scope"],
+                        "excerpt": item["excerpt"]})
     return {"status": "retrieved" if results else "not_found",
             "method": "fusion des rangs BM25 + embeddings (RRF)" if vector_informative else "BM25 (signal vectoriel constant écarté)",
             "embedding_model": settings.rag_embedding_model, "embedding_dimension": len(query_vectors[0]),
@@ -748,19 +790,18 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
     for source in dict.fromkeys(item["source"] for item in citations):
         passages = [item for item in citations if item["source"] == source]
         grouped_context.append(f"DOCUMENT : {source}\n" + "\n\n".join(
-            f"[{item['citation']} | {item['source']} | page {item['page']}]\n{item['excerpt']}" for item in passages))
+            f"[{item['citation']} | {item['source']} | page {item['page']}" +
+            (f" | portée des exclusions : {item['exclusion_scope']}" if item.get("exclusion_scope") else "") +
+            f"]\n{item['excerpt']}" for item in passages))
     context = "\n\n".join(grouped_context)
     system_prompt = (
-        "Tu es un assistant documentaire d'assurance. Réponds en français à partir du seul contexte fourni. "
-        "Réponds par une affirmation vérifiable par ligne, 35 mots maximum, et n'associe pas plusieurs faits indépendants dans une même ligne. "
-        "Termine chaque affirmation par une citation exacte telle que [S1], dont l'identifiant existe dans le contexte. "
-        "Pour une liste, écris un élément par ligne et cite chaque élément séparément. "
-        "Si plusieurs contrats sont présents, sépare les informations par contrat, cite le nom exact du document et ne fusionne jamais leurs clauses. "
-        "N'effectue une comparaison que si la question la demande explicitement. "
-        "Si le contexte ne contient pas la réponse, réponds exactement : Je ne trouve pas la réponse dans les extraits fournis [S1]. "
-        "Reprends les noms, délais, nombres et conditions tels qu'ils figurent dans les extraits. "
-        "N'invente ni clause, ni page, ni citation et ne conclus jamais qu'un sinistre est couvert ou refusé. "
-        "Si un fait n'est pas établi par les extraits, indique-le séparément sans le présenter comme vrai."
+        "Réponds en français en utilisant uniquement les extraits. Commence directement par les faits, sans introduction. "
+        "Donne au plus trois points courts, un fait par ligne, au plus 22 mots par point. "
+        "Reprends une clause complète et fidèle au texte; termine chaque point par sa citation exacte [S1] (identifiant présent dans les extraits). "
+        "Pour les exclusions, utilise le passage de portée correspondante : générales pour l'ensemble des garanties, ou propres à la garantie demandée. "
+        "Pour plusieurs contrats, garde leurs clauses séparées; ne compare que si la question le demande. "
+        "N'invente aucun fait, chiffre ou citation et ne conclus jamais sur l'indemnisation. "
+        "Si aucune clause ne répond à la question, réponds exactement : Je ne trouve pas la réponse dans les extraits fournis [S1]."
     )
     user_prompt = f"Question: {query}\n\nContexte documentaire vérifié:\n{context}"
     answer = _generate(system_prompt, user_prompt)
@@ -782,9 +823,17 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
     repaired = False
     used_ids: set[str] = set()
     invalid_citation = False
+    seen_claims: set[str] = set()
     for claim, claim_refs in claims:
+        claim_key = " ".join(_folded_text(re.sub(r"\[S\d+\]", "", claim)).split()).strip(" .!?:;")
+        if claim_key in seen_claims:
+            continue
+        seen_claims.add(claim_key)
         if claim_refs - valid:
             invalid_citation = True
+        if len(claim.split()) > 30 or len(repaired_claims) >= 4:
+            uncertain_claims.append(claim)
+            continue
         if not _claim_is_relevant_to_query(
             claim, query, [name for name in [retrieval.get("source_filter"), *retrieval.get("comparison_sources", [])] if name]
         ):
@@ -807,9 +856,10 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
         used_ids.add(best["citation"])
         repaired_claims.append(f"{claim.rstrip(' .!?;:')} [{best['citation']}].")
     if not repaired_claims:
-        answer = ("Aucune affirmation n'a pu être confirmée par les passages récupérés. "
-                  "Recherche complémentaire nécessaire. Éléments non confirmés : " +
-                  " ; ".join(f"« {claim} »" for claim in uncertain_claims))
+        unresolved = next((re.sub(r"\[S\d+\]", "", claim).strip(" .!?:;")
+                           for claim in uncertain_claims if len(claim.split()) <= 22), None)
+        answer = (f"Aucune affirmation confirmée. Éléments non confirmés : {unresolved}."
+                  if unresolved else "Je ne trouve pas de réponse suffisamment étayée dans les extraits récupérés. Reformulez la question ou vérifiez les pages citées.")
         generation = "rejected_uncited_or_unsupported_response"
         validation = "no_supported_claims"
     elif not claims:
@@ -818,8 +868,12 @@ def generate_grounded_answer(query: str, owner_id: int | None = None, top_k: int
         validation = "no_supported_claims"
     else:
         if uncertain_claims:
-            repaired_claims.append("À vérifier — ces affirmations ne sont pas confirmées par les passages récupérés : " +
-                                   " ; ".join(f"« {claim} »" for claim in uncertain_claims))
+            unresolved = next((re.sub(r"\[S\d+\]", "", claim).strip(" .!?:;")
+                               for claim in uncertain_claims if len(claim.split()) <= 22), None)
+            if unresolved:
+                repaired_claims.append(f"À vérifier (non confirmés) : {unresolved}.")
+            else:
+                repaired_claims.append("À vérifier — les détails non confirmés ne sont pas repris comme des faits.")
         answer = "\n".join(repaired_claims)
         generation = settings.rag_llm_provider
         validation = ("partial_support_with_uncertain_claims" if uncertain_claims else

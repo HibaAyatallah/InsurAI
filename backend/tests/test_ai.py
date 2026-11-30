@@ -21,6 +21,21 @@ def test_rule_nlp_extracts_amounts_and_references_without_inventing_values():
     assert result["references"] == ["SIN-AB1234"]
 
 
+def test_rule_nlp_recognizes_claim_contract_and_invoice_references_without_sinistre_false_positive():
+    result = analyze_description("SIN-AB1234 CTR-2025-004 FAC2026ABC1. Le SINISTRE est ouvert; référence SINISTRE.")
+    assert {"SIN-AB1234", "CTR-2025-004", "FAC2026ABC1"}.issubset(result["references"])
+    assert "SINISTRE" not in result["references"]
+
+
+def test_rule_nlp_separates_invoice_date_from_accident_date():
+    result = analyze_description(
+        "Accident déclaré le 2025-11-29. Facture établie le 2025-12-02.", datetime(2025, 11, 29)
+    )
+    assert result["accident_dates"] == ["2025-11-29"]
+    assert result["invoice_dates"] == ["2025-12-02"]
+    assert result["inconsistencies"] == []
+
+
 def test_claim_summary_labels_experimental_detections_without_deciding(monkeypatch):
     monkeypatch.setattr("app.ai.agent.service.search_contracts", lambda *args, **kwargs: {
         "status": "not_found", "results": [], "message": "aucun extrait",
@@ -43,6 +58,35 @@ def test_claim_summary_labels_experimental_detections_without_deciding(monkeypat
     vision = result["structured"]["vision_model_results"][0]
     assert "thung" in vision["excerpt"]
     assert "probabilité de dommage réel" in vision["excerpt"]
+
+
+def test_agent_requests_only_missing_document_types_and_deduplicates_recommendations(monkeypatch):
+    monkeypatch.setattr("app.ai.agent.service.search_contracts", lambda *args, **kwargs: {
+        "status": "retrieved", "results": [{"source": "policy.pdf", "page": 3, "citation": "S1", "excerpt": "Garantie."}],
+    })
+    claim = SimpleNamespace(reference="SIN-1", title="Dossier", insured_name=None,
+                            description="Accident de stationnement.", accident_date=None,
+                            estimated_amount=None, vehicles=[])
+    present_policy = SimpleNamespace(document_type="policy", extracted_text=None, filename="policy.pdf")
+    result = analyze_claim(claim, [present_policy])
+    request_step = next(step for step in result["structured"]["next_steps"] if step.startswith("Demander"))
+    assert "Constat / déclaration d'accident" in request_step
+    assert "Contrat ou attestation" not in request_step
+    assert len(result["structured"]["next_steps"]) == len(set(result["structured"]["next_steps"]))
+
+
+def test_agent_does_not_request_documents_when_both_required_types_are_present(monkeypatch):
+    monkeypatch.setattr("app.ai.agent.service.search_contracts", lambda *args, **kwargs: {
+        "status": "retrieved", "results": [{"source": "policy.pdf", "page": 3, "citation": "S1", "excerpt": "Garantie."}],
+    })
+    claim = SimpleNamespace(reference="SIN-1", title="Dossier", insured_name=None,
+                            description="Accident de stationnement.", accident_date=None,
+                            estimated_amount=None, vehicles=[])
+    documents = [SimpleNamespace(document_type=kind, extracted_text=None, filename=f"{kind}.pdf")
+                 for kind in ("policy", "accident_report")]
+    result = analyze_claim(claim, documents)
+    assert result["structured"]["missing_documents"] == []
+    assert not any(step.startswith("Demander") for step in result["structured"]["next_steps"])
 
 
 def test_rag_retrieves_real_policy_excerpts_with_page_citations(tmp_path, monkeypatch):

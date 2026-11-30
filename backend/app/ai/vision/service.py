@@ -8,6 +8,15 @@ from app.core.config import settings
 
 VEHICLE_CLASSES = {"car", "truck", "bus", "motorcycle"}
 DAMAGE_CLASSES = {"be_den", "mat_bo_phan", "mop_lom", "rach", "thung", "tray_son", "vo_kinh"}
+DAMAGE_LABELS_FR = {
+    "be_den": "Phare brisé",
+    "mat_bo_phan": "Élément manquant",
+    "mop_lom": "Enfoncement",
+    "rach": "Rayure",
+    "thung": "Perforation",
+    "tray_son": "Peinture éraflée",
+    "vo_kinh": "Vitre brisée",
+}
 EXPERIMENTAL_WARNING = (
     "Modèle expérimental : ne pas utiliser pour une décision d'indemnisation ni comme évaluation fiable. "
     "Le score est une confiance du modèle, pas une probabilité de dommage réel. "
@@ -67,10 +76,12 @@ def analyze_experimental_damage_image(image_path: Path) -> dict[str, Any]:
     detections: list[dict[str, Any]] = []
     for box in result.boxes or []:
         class_id = int(box.cls.item())
+        class_name = str(names.get(class_id, class_id)) if isinstance(names, dict) else str(names[class_id])
         detections.append({
             "class_id": class_id,
-            "class_name": str(names.get(class_id, class_id)) if isinstance(names, dict) else str(names[class_id]),
-            "damage_type": str(names.get(class_id, class_id)) if isinstance(names, dict) else str(names[class_id]),
+            "class_name": class_name,
+            "damage_type": class_name,
+            "label_fr": DAMAGE_LABELS_FR.get(class_name, class_name),
             "confidence": float(box.conf.item()),
             "bbox_xyxy": [float(value) for value in box.xyxy[0].tolist()],
         })
@@ -128,6 +139,7 @@ def _analyze_with_model(image_path: Path, model_path: Path | None) -> dict[str, 
             vehicles.append(item)
         if normalized in damage_map:
             item["damage_type"] = damage_map[normalized]
+            item["label_fr"] = DAMAGE_LABELS_FR.get(normalized, label)
             damages.append(item)
     return {
         "model_name": model_path.name,

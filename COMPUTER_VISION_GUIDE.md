@@ -20,6 +20,8 @@ EXPERIMENTAL_DAMAGE_MODEL_PATH=../runs/damage_detection/baseline_yolo11n_detecti
 
 Dans Docker Compose, les poids sont montés en lecture seule. Le modèle expérimental expose les classes source `be_den`, `mat_bo_phan`, `mop_lom`, `rach`, `thung`, `tray_son`, `vo_kinh`. Les scores sont des confiances du réseau, pas des probabilités de dommage réel.
 
+L'interface et les rapports affichent aussi un libellé français tout en conservant le nom et l'identifiant d'origine : `be_den` (phare brisé), `mat_bo_phan` (élément manquant), `mop_lom` (enfoncement), `rach` (rayure), `thung` (perforation), `tray_son` (peinture éraflée), `vo_kinh` (vitre brisée). Les coordonnées des boîtes, scores et avertissements restent inchangés.
+
 ## Dataset de détection préparé
 
 Le dataset brut contient 13 945 images et 36 081 régions polygonales. Le préflight a relevé 1 593 régions hors limites et 18 groupes d'images exactes, dont cinq répartis entre train et validation. Les originaux et leurs JSON restent intacts.

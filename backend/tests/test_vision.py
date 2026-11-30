@@ -93,6 +93,40 @@ def test_experimental_detector_returns_damage_boxes_and_safety_metadata(tmp_path
     assert "absence de dommage" in result["warning"]
 
 
+def test_damage_class_translations_preserve_original_names_and_ids(tmp_path, monkeypatch):
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"weights")
+    monkeypatch.setattr(settings, "experimental_damage_model_path", weights)
+
+    class Scalar:
+        def __init__(self, value): self.value = value
+        def item(self): return self.value
+
+    class Coordinates:
+        def tolist(self): return [1.0, 2.0, 8.0, 9.0]
+
+    class Box:
+        def __init__(self, class_id):
+            self.cls, self.conf, self.xyxy = Scalar(class_id), Scalar(0.7), [Coordinates()]
+
+    class Result:
+        names = {i: name for i, name in enumerate(sorted(service.DAMAGE_CLASSES))}
+        boxes = [Box(i) for i in range(len(names))]
+        orig_shape = (10, 10)
+
+    class Model:
+        task = "detect"
+        def predict(self, **kwargs): return [Result()]
+
+    monkeypatch.setattr(service, "_load_model", lambda _: Model())
+    response = service.analyze_experimental_damage_image(tmp_path / "photo.jpg")
+    detections = response["damage_detections"]
+    assert {item["class_name"]: item["label_fr"] for item in detections} == service.DAMAGE_LABELS_FR
+    assert [item["class_id"] for item in detections] == list(range(7))
+    assert all(item["bbox_xyxy"] == [1.0, 2.0, 8.0, 9.0] and item["confidence"] == 0.7 for item in detections)
+    assert response["warning"] == service.EXPERIMENTAL_WARNING
+
+
 def test_experimental_detector_rejects_segmentation_model(tmp_path, monkeypatch):
     weights = tmp_path / "best.pt"
     weights.write_bytes(b"weights")

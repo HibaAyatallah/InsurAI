@@ -19,9 +19,12 @@ def _vision_excerpt(result: dict[str, Any], detections: list[dict[str, Any]]) ->
         return f"0 détection du modèle expérimental. L'absence de détection ne signifie pas l'absence de dommage. {warning}"
     labels = []
     for item in detections:
-        name = item.get("damage_type") or item.get("class_name") or "classe inconnue"
+        original_name = item.get("class_name") or item.get("damage_type") or "classe inconnue"
+        name = item.get("label_fr") or item.get("damage_type") or original_name
+        class_id = item.get("class_id")
+        class_suffix = f" [{original_name}, classe {class_id}]" if class_id is not None else f" [{original_name}]"
         confidence = float(item.get("confidence") or 0)
-        labels.append(f"{name} (confiance du modèle {confidence:.0%})")
+        labels.append(f"{name}{class_suffix} (confiance du modèle {confidence:.0%})")
     return (
         f"{len(detections)} détection(s) expérimentale(s) : {', '.join(labels)}. "
         "Ce score n'est pas une probabilité de dommage réel. " + warning
@@ -77,7 +80,8 @@ def analyze_claim(claim: Claim, documents: list[Document], image_analyses: list[
 
     next_steps = []
     if missing:
-        next_steps.append("Demander les documents contractuels et le constat manquants.")
+        labels = [item["label"] for item in missing]
+        next_steps.append("Demander uniquement les pièces manquantes : " + ", ".join(labels) + ".")
     if description_check["inconsistencies"]:
         next_steps.append("Vérifier avec le déclarant la chronologie et la date du sinistre.")
     if retrieval["results"]:
@@ -87,6 +91,7 @@ def analyze_claim(claim: Claim, documents: list[Document], image_analyses: list[
     if any(item.get("damage_model_available") for item in vision_evidence):
         next_steps.append("Revoir les détections expérimentales sur les images. Elles n'évaluent ni le coût de réparation, ni la responsabilité.")
     next_steps.append("Faire valider les dommages et la responsabilité par le gestionnaire; cette analyse ne prend aucune décision d'indemnisation.")
+    next_steps = list(dict.fromkeys(next_steps))
 
     summary_parts = [f"Dossier {claim.reference} — {claim.title}."]
     if claim.insured_name:

@@ -108,7 +108,7 @@ def test_grounded_generation_uses_only_retrieved_context(isolated_index, monkeyp
     answer = service.generate_grounded_answer("Quelle franchise est prévue ?", owner_id=7)
     assert answer["answer"].endswith("[S1].")
     assert answer["citations"][0]["source"] == "conditions.pdf"
-    assert "page 1" in seen["prompt"] and "seul contexte" in seen["system"]
+    assert "page 1" in seen["prompt"] and "uniquement les extraits" in seen["system"]
 
 
 def test_supported_model_sentence_gets_source_page_citation(isolated_index, monkeypatch):
@@ -163,6 +163,15 @@ def test_french_reformulation_and_list_claims_keep_exact_source_citation(isolate
     assert result["citations"][0]["source"] == "axa_conditions.pdf"
     assert result["citations"][0]["page"] == 1
     assert "garanties souscrites" in result["citations"][0]["excerpt"]
+
+
+def test_rag_answer_caps_supported_claims_and_does_not_return_a_long_list(isolated_index, monkeypatch):
+    service.ingest_uploaded_pdf("conditions.pdf", make_pdf("La franchise automobile est de 10 pour cent."), owner_id=7)
+    monkeypatch.setattr(service, "_generate", lambda *_: " ".join(
+        "La franchise automobile est de 10 pour cent [S1]." for _ in range(7)))
+    result = service.generate_grounded_answer("Quelle franchise automobile est prévue ?", owner_id=7)
+    assert len(result["answer"].splitlines()) <= 5
+    assert result["answer"].count("La franchise automobile") <= 4
 
 
 def test_opposite_negation_is_not_supported(isolated_index, monkeypatch):
@@ -262,6 +271,21 @@ def test_assurauto_contract_topics_retrieve_expected_evidence(
     assert all(item["source"] == indexed_assurauto_contract for item in result["results"])
     assert any(item["page"] == expected_page and expected_text in item["excerpt"].casefold()
                for item in result["results"])
+    if expected_page in {15, 33}:
+        expected_scope = "general" if expected_page == 33 else "specific"
+        matching = next(item for item in result["results"] if item["page"] == expected_page)
+        assert matching["exclusion_scope"] == expected_scope
+
+
+def test_exclusion_page_scopes_separate_general_from_guarantee_specific_text():
+    general = "VI . LES EXCLUSIONS GENERALES\nPour l'ensemble des garanties, le contrat ne couvre pas..."
+    specific = ("Garantie Protection du Conducteur\nExclusions\nOutre les exclusions prévues au paragraphe "
+                "« Exclusions Générales », sont également applicables les exclusions suivantes")
+    assert service._requested_exclusion_scope("Quelles sont les exclusions générales ?") == "general"
+    assert service._requested_exclusion_scope("Quelles exclusions spécifiques à la garantie ?") == "specific"
+    assert service._page_exclusion_scope(general) == "general"
+    assert service._page_exclusion_scope(specific) == "specific"
+    assert service._page_exclusion_scope("Exclusions Générales », et sans préjudice des dispositions de l'article 18") is None
 
 
 def test_embedding_dimension_mismatch_is_reported_without_changing_index(isolated_index):
@@ -314,7 +338,7 @@ def test_comparison_context_keeps_contracts_in_separate_groups(isolated_index, m
     assert result["comparison_sources"] == ["assurauto_plus.pdf", "axa_conditions.pdf"]
     assert "DOCUMENT : assurauto_plus.pdf" in captured["prompt"]
     assert "DOCUMENT : axa_conditions.pdf" in captured["prompt"]
-    assert "ne fusionne jamais leurs clauses" in captured["system"]
+    assert "garde leurs clauses séparées" in captured["system"]
 
 
 def test_no_relevant_context_does_not_call_generator(isolated_index, monkeypatch):

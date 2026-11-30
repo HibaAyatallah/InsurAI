@@ -80,6 +80,7 @@ def test_real_e5_context_supports_reformulated_answer_with_exact_provenance(real
     assert result["citations"][0]["source"] == ASSURAUTO
     assert result["citations"][0]["page"] == 11
     assert result["citations"][0]["excerpt"] in captured["user"]
+    assert "Commence directement par les faits" in captured["system"]
 
 
 def test_real_e5_finds_roles_of_general_and_particular_conditions(real_e5_index):
@@ -90,11 +91,22 @@ def test_real_e5_finds_roles_of_general_and_particular_conditions(real_e5_index)
 
 
 def test_real_e5_finds_general_exclusions_not_only_specific_exclusions(real_e5_index):
-    result = service.retrieve("Quelles sont les principales exclusions générales du contrat ?", top_k=5)
+    result = service.retrieve("Quelles sont les principales exclusions générales du contrat AssurAuto Plus ?", top_k=5)
     passage = _find(result["results"], ASSURAUTO, 33, "EXCLUSIONS GENERALES")
     assert passage is not None
+    assert result["results"][0]["page"] == 33
+    assert result["results"][0]["exclusion_scope"] == "general"
     assert any("assure pas" in item["excerpt"].casefold() for item in result["results"]
                if item["source"] == ASSURAUTO and item["page"] == 33)
+
+
+def test_real_e5_specific_guarantee_exclusions_prioritize_the_guarantee_section(real_e5_index):
+    query = "Quelles exclusions spécifiques s'appliquent à la garantie Protection du Conducteur dans CG_AssurAuto_Plus ?"
+    result = service.retrieve(query, top_k=5)
+    assert result["results"]
+    assert result["results"][0]["source"] == ASSURAUTO
+    assert result["results"][0]["page"] == 15
+    assert result["results"][0]["exclusion_scope"] == "specific"
 
 
 def test_real_e5_finds_complementary_guarantees_and_clause(real_e5_index):
