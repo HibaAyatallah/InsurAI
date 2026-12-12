@@ -267,6 +267,61 @@ def test_experimental_damage_analysis_persists_boxes_and_warning(client: TestCli
     assert persisted.json()[0]["results"]["image_size"] == {"width": 24, "height": 24}
 
 
+def test_vision_reviews_are_individual_persistent_and_keep_original_predictions(client: TestClient, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+    from app.api.routes import documents as document_routes
+
+    claim = create_claim(client)
+    image_bytes = BytesIO()
+    Image.new("RGB", (24, 24), color="white").save(image_bytes, format="JPEG")
+    uploaded = client.post(f"/api/v1/claims/{claim['id']}/documents",
+                           files={"file": ("review.jpg", image_bytes.getvalue(), "image/jpeg")},
+                           data={"document_type": "photo"})
+    document_id = uploaded.json()["documents"][0]["id"]
+    source_detections = [
+        {"class_id": 2, "class_name": "mop_lom", "damage_type": "mop_lom", "confidence": 0.61, "bbox_xyxy": [2, 3, 12, 15]},
+        {"class_id": 4, "class_name": "rach", "damage_type": "rach", "confidence": 0.73, "bbox_xyxy": [1, 2, 9, 11]},
+        {"class_id": 5, "class_name": "thung", "damage_type": "thung", "confidence": 0.52, "bbox_xyxy": [4, 5, 14, 17]},
+    ]
+    monkeypatch.setattr(document_routes, "analyze_experimental_damage_image", lambda _: {
+        "model_name": "best.pt", "model_task": "detect", "model_classes": [],
+        "vehicle_detection_available": False, "damage_model_available": True,
+        "vehicle_detections": [], "detection_count": 3, "image_size": {"width": 24, "height": 24},
+        "damage_detections": source_detections, "warning": "Experimental", "note": "Experimental",
+    })
+    analysis = client.post(f"/api/v1/documents/{document_id}/analyze-image").json()
+    analysis_id = analysis["id"]
+    base = f"/api/v1/documents/{document_id}/image-analyses/{analysis_id}/detections"
+
+    confirmed = client.post(f"{base}/0/review", json={"decision": "confirmed"})
+    assert confirmed.status_code == 200
+    assert confirmed.json()["review"]["decision"] == "confirmed"
+    assert client.post(f"{base}/0/review", json={"decision": "confirmed"}).status_code == 200
+    corrected = client.post(f"{base}/1/review", json={
+        "decision": "corrected", "corrected_category": "Fissure observée",
+        "observation": "Observation gestionnaire", "justification": "La classe proposée ne correspond pas à la photo.",
+    })
+    assert corrected.status_code == 200
+    assert corrected.json()["original_detection"] == source_detections[1]
+    assert client.post(f"{base}/2/review", json={"decision": "rejected"}).status_code == 422
+    rejected = client.post(f"{base}/2/review", json={"decision": "rejected", "justification": "La zone encadrée ne montre pas le dommage indiqué."})
+    assert rejected.status_code == 200
+
+    persisted = client.get(f"/api/v1/documents/{document_id}/image-analyses").json()[0]
+    assert [item["decision"] for item in persisted["reviews"]] == ["confirmed", "corrected", "rejected"]
+    assert persisted["review_summary"] == {"status": "corrected", "total": 3, "pending": 0, "confirmed": 1, "corrected": 1, "rejected": 1}
+    assert persisted["results"]["damage_detections"] == source_detections
+    assert len(persisted["reviews"][0]["history"]) == 2
+    assert persisted["reviews"][1]["history"][0]["reviewer_name"] == "Test Gestionnaire"
+
+    outsider = client.post("/api/v1/auth/register", json={
+        "full_name": "Autre Gestionnaire", "email": "outsider@example.com", "password": "Strong-other-pass-123",
+    }).json()["access_token"]
+    denied = client.get(f"/api/v1/documents/{document_id}/image-analyses", headers={"Authorization": f"Bearer {outsider}"})
+    assert denied.status_code == 404
+
+
 def test_claim_agent_report_persists_real_retrieval_evidence(client: TestClient, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "rag_index_path", tmp_path / "rag.sqlite3")
     monkeypatch.setattr(settings, "rag_upload_dir", tmp_path / "rag_uploads")

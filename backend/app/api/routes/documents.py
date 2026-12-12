@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -11,8 +12,10 @@ from app.ai.vision.service import ModelUnavailable, analyze_experimental_damage_
 from app.core.config import settings
 from app.core.security import get_current_user
 from app.db.session import get_db
-from app.models import Claim, Damage, Document, ImageAnalysis, User
+from app.models import (Claim, Damage, Document, ImageAnalysis, User, VisionDetectionReview,
+                        VisionDetectionReviewEvent)
 from app.schemas.analysis import DocumentListRead
+from app.schemas.vision_review import VisionReviewDecision, VisionReviewEventRead, VisionReviewRead
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -127,7 +130,14 @@ def analyze_uploaded_image(document_id: int, db: Session = Depends(get_db), user
     db.commit()
     db.refresh(row)
     return {"id": row.id, "document_id": row.document_id, "analysis_type": row.analysis_type,
-            "model_name": row.model_name, "results": row.results, "created_at": row.created_at}
+            "model_name": row.model_name, "results": row.results, "created_at": row.created_at,
+            "reviews": [{"detection_index": index, "decision": "pending", "corrected_category": None,
+                         "description": None, "observation": None, "justification": None, "reviewer_id": None,
+                         "reviewer_name": None, "reviewed_at": None, "history": []}
+                        for index, _ in enumerate(result.get("damage_detections") or [])],
+            "review_summary": {"status": "pending", "total": len(result.get("damage_detections") or []),
+                               "pending": len(result.get("damage_detections") or []), "confirmed": 0,
+                               "corrected": 0, "rejected": 0}}
 
 
 @router.get("/{document_id}/image-analyses")
@@ -135,5 +145,76 @@ def list_image_analyses(document_id: int, db: Session = Depends(get_db), user: U
     _get_owned_document(document_id, db, user)
     rows = db.scalars(select(ImageAnalysis).where(ImageAnalysis.document_id == document_id)
                       .order_by(ImageAnalysis.created_at.desc())).all()
-    return [{"id": row.id, "document_id": row.document_id, "analysis_type": row.analysis_type,
-             "model_name": row.model_name, "results": row.results, "created_at": row.created_at} for row in rows]
+    output = []
+    for row in rows:
+        detections = row.results.get("damage_detections") or []
+        saved = db.scalars(select(VisionDetectionReview).where(VisionDetectionReview.image_analysis_id == row.id)
+                           .order_by(VisionDetectionReview.detection_index)).all()
+        by_index = {item.detection_index: item for item in saved}
+        reviews = []
+        for index in range(len(detections)):
+            item = by_index.get(index)
+            reviews.append({"detection_index": index, "decision": item.decision if item else "pending",
+                            "corrected_category": item.corrected_category if item else None,
+                            "description": item.description if item else None,
+                            "observation": item.observation if item else None,
+                            "justification": item.justification if item else None,
+                            "reviewer_id": item.reviewer_id if item else None,
+                            "reviewer_name": item.reviewer_name if item else None,
+                            "reviewed_at": item.reviewed_at if item else None,
+                            "history": [VisionReviewEventRead.model_validate(event).model_dump()
+                                        for event in item.history] if item else []})
+        counts = {decision: sum(review["decision"] == decision for review in reviews)
+                  for decision in ("pending", "confirmed", "corrected", "rejected")}
+        aggregate = "pending" if counts["pending"] or not reviews else (
+            "corrected" if counts["corrected"] else "confirmed" if counts["confirmed"] else "rejected")
+        output.append({"id": row.id, "document_id": row.document_id, "analysis_type": row.analysis_type,
+                       "model_name": row.model_name, "results": row.results, "created_at": row.created_at,
+                       "reviews": reviews, "review_summary": {"status": aggregate, "total": len(reviews), **counts}})
+    return output
+
+
+@router.post("/{document_id}/image-analyses/{analysis_id}/detections/{detection_index}/review")
+def review_image_detection(document_id: int, analysis_id: int, detection_index: int, payload: VisionReviewDecision,
+                           db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    _get_owned_document(document_id, db, user)
+    analysis = db.scalar(select(ImageAnalysis).where(ImageAnalysis.id == analysis_id,
+                                                     ImageAnalysis.document_id == document_id))
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="Analyse visuelle introuvable")
+    detections = analysis.results.get("damage_detections") or []
+    if detection_index < 0 or detection_index >= len(detections):
+        raise HTTPException(status_code=404, detail="Détection introuvable dans les résultats originaux")
+
+    review = db.scalar(select(VisionDetectionReview).where(
+        VisionDetectionReview.image_analysis_id == analysis_id,
+        VisionDetectionReview.detection_index == detection_index).with_for_update())
+    now = datetime.now(timezone.utc)
+    if review is None:
+        review = VisionDetectionReview(image_analysis_id=analysis_id, detection_index=detection_index)
+        db.add(review)
+        db.flush()
+    review.decision = payload.decision
+    review.corrected_category = payload.corrected_category
+    review.description = payload.description.strip() if payload.description else None
+    review.observation = payload.observation.strip() if payload.observation else None
+    review.justification = payload.justification.strip() if payload.justification else None
+    review.reviewer_id = user.id
+    review.reviewer_name = user.full_name
+    review.reviewed_at = now
+    event = VisionDetectionReviewEvent(review_id=review.id, decision=payload.decision,
+                                       corrected_category=review.corrected_category,
+                                       description=review.description, observation=review.observation,
+                                       justification=review.justification, reviewer_id=user.id,
+                                       reviewer_name=user.full_name, created_at=now)
+    db.add(event)
+    db.commit()
+    db.refresh(review)
+    output = VisionReviewRead(detection_index=review.detection_index, decision=review.decision,
+                              corrected_category=review.corrected_category, description=review.description,
+                              observation=review.observation, justification=review.justification,
+                              reviewer_id=review.reviewer_id, reviewer_name=review.reviewer_name,
+                              reviewed_at=review.reviewed_at,
+                              history=[VisionReviewEventRead.model_validate(item) for item in review.history])
+    return {"review": output.model_dump(mode="json"), "original_detection": detections[detection_index],
+            "note": "La prédiction originale YOLO est conservée séparément de cette décision humaine."}

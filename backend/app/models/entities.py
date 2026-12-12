@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Enum, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Enum, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -125,3 +125,38 @@ class ImageAnalysis(Base):
     results: Mapped[dict] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     claim: Mapped[Claim] = relationship(back_populates="image_analyses")
+
+
+class VisionDetectionReview(Base):
+    """Latest human decision for one immutable detection in an image analysis."""
+    __tablename__ = "vision_detection_reviews"
+    __table_args__ = (UniqueConstraint("image_analysis_id", "detection_index", name="uq_vision_review_analysis_detection"), {"sqlite_autoincrement": True})
+    id: Mapped[int] = mapped_column(primary_key=True)
+    image_analysis_id: Mapped[int] = mapped_column(ForeignKey("image_analyses.id", ondelete="CASCADE"), index=True)
+    detection_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    decision: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    corrected_category: Mapped[str | None] = mapped_column(String(120))
+    description: Mapped[str | None] = mapped_column(Text)
+    observation: Mapped[str | None] = mapped_column(Text)
+    justification: Mapped[str | None] = mapped_column(Text)
+    reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    reviewer_name: Mapped[str | None] = mapped_column(String(160))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    analysis: Mapped[ImageAnalysis] = relationship()
+    history: Mapped[list["VisionDetectionReviewEvent"]] = relationship(back_populates="review", order_by="VisionDetectionReviewEvent.created_at", cascade="all, delete-orphan")
+
+
+class VisionDetectionReviewEvent(Base):
+    """Append-only audit record; the original YOLO result stays in ImageAnalysis.results."""
+    __tablename__ = "vision_detection_review_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    review_id: Mapped[int] = mapped_column(ForeignKey("vision_detection_reviews.id", ondelete="CASCADE"), index=True)
+    decision: Mapped[str] = mapped_column(String(20), nullable=False)
+    corrected_category: Mapped[str | None] = mapped_column(String(120))
+    description: Mapped[str | None] = mapped_column(Text)
+    observation: Mapped[str | None] = mapped_column(Text)
+    justification: Mapped[str | None] = mapped_column(Text)
+    reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    reviewer_name: Mapped[str | None] = mapped_column(String(160))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    review: Mapped[VisionDetectionReview] = relationship(back_populates="history")

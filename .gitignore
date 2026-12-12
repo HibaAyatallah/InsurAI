@@ -47,3 +47,7 @@ frontend/dist/
 # Frontend generated files
 frontend/dist/
 frontend/tsconfig.tsbuildinfo
+
+
+
+restore-backup-pre-smart-estimation-*/

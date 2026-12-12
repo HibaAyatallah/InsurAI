@@ -12,7 +12,8 @@ from app.ai.rag.service import (RAGUnavailable, delete_document as delete_rag_do
                                 search_contracts)
 from app.core.security import get_current_user
 from app.db.session import get_db
-from app.models import AnalysisReport, Claim, Damage, Document, ImageAnalysis, User
+from app.models import (AnalysisReport, Claim, Damage, Document, ImageAnalysis, User,
+                        VisionDetectionReview)
 from app.schemas.analysis import AnalysisReportRead, RAGSearchRequest
 
 analytics_router = APIRouter(prefix="/analytics", tags=["analytics"])
@@ -50,6 +51,34 @@ def run_claim_analysis(claim_id: int, db: Session = Depends(get_db), user: User 
     if claim is None:
         raise HTTPException(status_code=404, detail="Dossier de sinistre introuvable")
     result = analyze_claim(claim, claim.documents, claim.image_analyses)
+    report_evidence = result.setdefault("evidence", [])
+    human_reviews = []
+    for image_analysis in claim.image_analyses:
+        detections = image_analysis.results.get("damage_detections") or []
+        reviews = db.scalars(select(VisionDetectionReview).where(
+            VisionDetectionReview.image_analysis_id == image_analysis.id)).all()
+        by_index = {item.detection_index: item for item in reviews}
+        for index, original in enumerate(detections):
+            review = by_index.get(index)
+            decision = review.decision if review else "pending"
+            entry = {"source": "human_review", "image_analysis_id": image_analysis.id,
+                     "document_id": image_analysis.document_id, "detection_index": index,
+                     "original_prediction": original, "decision": decision,
+                     "corrected_category": review.corrected_category if review else None,
+                     "description": review.description if review else None,
+                     "observation": review.observation if review else None,
+                     "justification": review.justification if review else None,
+                     "reviewer_id": review.reviewer_id if review else None,
+                     "reviewer_name": review.reviewer_name if review else None,
+                     "reviewed_at": review.reviewed_at.isoformat() if review and review.reviewed_at else None}
+            human_reviews.append(entry)
+            report_evidence.append({"kind": "vision_human_review", "source": f"Analyse {image_analysis.id}, détection {index + 1}",
+                                       "page": None, "excerpt": f"Décision du gestionnaire : {decision}. " +
+                                       (f"Catégorie corrigée : {review.corrected_category}. " if review and review.corrected_category else "") +
+                                       (f"Justification : {review.justification}. " if review and review.justification else "") +
+                                       (f"Observation : {review.observation}" if review and review.observation else "")})
+    if human_reviews:
+        result["structured"]["human_vision_reviews"] = human_reviews
     report = AnalysisReport(claim_id=claim.id, summary=result["summary"],
                             recommendations=result["recommendations"], confidence=None,
                             evidence=result["evidence"], analysis=result["structured"])
